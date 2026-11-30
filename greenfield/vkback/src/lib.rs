@@ -206,7 +206,7 @@ struct ViewKey {
 struct Pipe {
     pipeline: vk::Pipeline,
     /// Vertex buffer slots its input layout reads (strides are dynamic).
-    vb_slots: Vec<u32>,
+    vb_slots: listrec::VbSlots,
     /// 32-bit float words of a slot-0 vertex (rect lists' fourth corner).
     vb_floats: u32,
     /// Made for rectangle lists with the geometry stage that completes them (`rect_stage`).
@@ -220,7 +220,7 @@ struct Pipe {
 
 /// A pipeline the workers are making: what goes with it once it is there.
 struct PartPipe {
-    vb_slots: Vec<u32>,
+    vb_slots: listrec::VbSlots,
     vb_floats: u32,
     rect_gs: bool,
     trs: Vec<Translated>,
@@ -438,7 +438,7 @@ pub struct VulkanBackend {
     /// View heap slot of the first view over title memory (`flatviews.rs`; user word 0x100).
     mem_base: u32,
     pub pstate: pipestate::Counts,
-    last_vb_slots: Vec<u32>,
+    last_vb_slots: listrec::VbSlots,
     last_vb_floats: u32,
     cb: Option<vk::CommandBuffer>,
     ended: Vec<vk::CommandBuffer>,
@@ -640,7 +640,7 @@ pub struct VulkanBackend {
     body_ops: u32,
     /// Precise: keep one dynamic-rendering pass across consecutive draws to the same targets (VKB_MERGE_PASS=0 off).
     merge_pass: bool,
-    pass_open: Option<(Vec<TargetRef>, Option<TargetRef>)>,
+    pass_open: Option<(Vec<TargetRef>, Option<TargetRef>, vk::Extent2D)>,
     bound: (vk::CommandBuffer, [vk::Pipeline; 2], [vk::PipelineLayout; 2]),
     marks_on: bool,
     /// Per mark: (pipeline, list number, pass number) of the profiled frame (gpuprof.rs).
@@ -827,7 +827,7 @@ impl VulkanBackend {
                 mem_base: n.min(RAW_TWIN - flatviews::SLOTS - 1),
                 rec: listrec::ListRec::new(),
                 pstate: Default::default(),
-                last_vb_slots: vec![],
+                last_vb_slots: Default::default(),
                 last_vb_floats: 0,
                 cb: None,
                 ended: vec![],
@@ -1388,7 +1388,7 @@ impl VulkanBackend {
     }
 
     fn same_pass(&self) -> bool {
-        self.pass_open.as_ref().is_some_and(|(t, d)| *t == self.rec.targets && *d == self.rec.depth_target)
+        self.pass_open.as_ref().is_some_and(|(t, d, _)| *t == self.rec.targets && *d == self.rec.depth_target)
     }
 
     fn end_pass(&mut self, cb: vk::CommandBuffer) {
@@ -2385,7 +2385,7 @@ impl VulkanBackend {
         let (layout, set2_layout, samplers) = self.pipeline_layout(&trs)?;
         let gfx = info.graphics.as_deref().map(|g| {
             let (vbinds, vattrs) = self.vertex_input(g);
-            self.last_vb_slots = vbinds.iter().map(|b| b.binding).collect();
+            self.last_vb_slots = listrec::VbSlots::from_iter(vbinds.iter().map(|b| b.binding));
             let (g, notes) = pipestate::host_state(g, self.d.depth_bounds, self.d.conservative);
             for (what, ex) in notes {
                 self.note(what, || format!("pipeline {id:#x}: {ex}"));
@@ -2582,9 +2582,8 @@ impl VulkanBackend {
     }
 
     /// The push block the shader expects: root descriptor VAs, then user data.
-    fn push_block(&mut self, stage: Stage, trs: &[Translated]) -> Vec<u32> {
-        let mut w = vec![0u32; 64];
-        let mut len = 0;
+    fn push_block(&mut self, stage: Stage, trs: &[Translated]) -> ([u32; 64], usize) {
+        let (mut w, mut len) = ([0u32; 64], 0usize);
         for tr in trs {
             self.push_one(stage, tr, &mut w);
             len = len.max(tr.push_base as usize + 2 * tr.roots.len() + tr.user_dwords as usize);
@@ -2592,15 +2591,14 @@ impl VulkanBackend {
         if len > 64 {
             self.note("push block does not fit 256 bytes", || format!("{len} words"));
         }
-        w.truncate(len.min(64));
-        w
+        (w, len.min(64))
     }
 
     fn push_one(&mut self, stage: Stage, tr: &Translated, w: &mut [u32]) {
         for (i, (c, slot)) in tr.roots.iter().enumerate() {
             let va = match (*c, *slot) {
                 ('s', 255) => self.strides.as_ref().map(|b| b.addr),
-                _ => match self.rec.root_views.get(&(stage, *slot)).copied() {
+                _ => match self.rec.root_view(stage, *slot) {
                     Some(a) => match self.tm.as_ref().and_then(|t| t.device_address(a)) {
                         Some(d) => Some(d),
                         None => {
@@ -2626,12 +2624,11 @@ impl VulkanBackend {
                 w[at + 1] = (va >> 32) as u32;
             }
         }
-        let base = tr.push_base as usize + 2 * tr.roots.len();
-        let start = self.rec.bound_heaps.iter().filter_map(|i| self.heaps.get(i)).find(|x| x.kind == 0).map_or(0, |x| x.start);
+        let (base, start) = (tr.push_base as usize + 2 * tr.roots.len(), self.rec.cbv_heap_start);
         for u in &tr.user_words {
             let v = match u.root {
-                0 => self.rec.root_consts.get(&(stage, u.slot)).and_then(|c| c.get(u.dword as usize)).copied().unwrap_or(0),
-                2 => self.rec.root_tables.get(&(stage, u.slot)).copied().unwrap_or(0).wrapping_sub(start) as u32,
+                0 => self.rec.root_const(stage, u.slot, u.dword),
+                2 => self.rec.root_table(stage, u.slot).wrapping_sub(start) as u32,
                 r if r >= 6 => match r - 6 {
                     0x100 => {
                         if self.mem_base == 0 {
@@ -2641,7 +2638,7 @@ impl VulkanBackend {
                         self.mem_base
                     }
                     k @ (0x101 | 0x102) => {
-                        let t = self.rec.root_tables.get(&(stage, u.slot)).copied().unwrap_or(0);
+                        let t = self.rec.root_table(stage, u.slot);
                         let a = self.view_addr.get(t + u64::from(u.dword) * 4);
                         // Address 0 handed to a shader: it reads title address 0 (victory-gpu
                         // `host_word` gives 0 too, and warns).
@@ -2654,7 +2651,7 @@ impl VulkanBackend {
                     0x103 => 0,
                     0x106 => self.threads_x,
                     k @ (0x104 | 0x105) => {
-                        let set = self.rec.root_views.get(&(stage, u.slot)).copied();
+                        let set = self.rec.root_view(stage, u.slot);
                         let a = set.unwrap_or(0);
                         if a == 0 && k == 0x104 {
                             let pipe = self.rec.cur_pipeline;
@@ -2729,51 +2726,52 @@ impl VulkanBackend {
             }
         }
         let cb = self.pre_op(cb, "op: draw");
-        let words = self.push_block(Stage::Graphics, &trs);
+        let (push_words, push_len) = self.push_block(Stage::Graphics, &trs);
+        let words = &push_words[..push_len];
         if self.qstats {
             eprintln!("[draw push] pipeline {id:#x} words {words:x?} heap start {:#x?}", self.rec.bound_heaps.iter().filter_map(|i| self.heaps.get(i)).map(|x| (x.kind, x.start)).collect::<Vec<_>>());
         }
         if self.watched(id) {
-            self.watch_dump(id, &words);
+            self.watch_dump(id, words);
         }
-        let (mut colors, mut ext) = (vec![], vk::Extent2D { width: 0, height: 0 });
-        for t in self.rec.targets.iter().chain(self.rec.depth_target.iter()).map(|t| t.resource).collect::<Vec<_>>() {
-            if !self.touched.contains(&t) {
-                self.touched.push(t);
-            }
-        }
-        let mut att_layers = u32::MAX;
-        for t in self.rec.targets.clone() {
-            if !self.images.contains_key(&t.resource) && self.null_target(&t, &mut colors) {
-                continue;
-            }
-            match self.attach_view(&t) {
-                Ok((v, e, l)) => {
-                    ext = e;
-                    att_layers = att_layers.min(l);
-                    colors.push(vk::RenderingAttachmentInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE));
+        let keep = self.precise && self.merge_pass && !self.qstats;
+        let merged = keep && self.same_pass() && !(self.rec.topology == 17 && !rect_gs);
+        let mut colors = [vk::RenderingAttachmentInfo::default(); 8];
+        let (mut ncolors, mut depth_att, mut has_stencil, mut att_layers) = (0usize, None, false, u32::MAX);
+        let mut ext = if merged { self.pass_open.as_ref().unwrap().2 } else { vk::Extent2D { width: 0, height: 0 } };
+        if !merged {
+            for t in &self.rec.targets { if !self.touched.contains(&t.resource) { self.touched.push(t.resource); } }
+            if let Some(d) = self.rec.depth_target && !self.touched.contains(&d.resource) { self.touched.push(d.resource); }
+            let nt = self.rec.targets.len();
+            if nt > colors.len() { self.fail("more than 8 color targets (the rest left out)", || format!("{nt}")); }
+            for i in 0..nt.min(colors.len()) {
+                let t = self.rec.targets[i];
+                if !self.images.contains_key(&t.resource) {
+                    if let Some(att) = self.null_target(&t) { colors[ncolors] = att; ncolors += 1; }
+                    continue;
                 }
-                Err(e) => {
-                    self.fail("color target unavailable", || e);
-                    return;
-                }
-            }
-        }
-        let mut depth_att = None;
-        if let Some(t) = self.rec.depth_target {
-            match self.attach_view(&t) {
-                Ok((v, e, l)) => {
-                    ext = e;
-                    att_layers = att_layers.min(l);
-                    depth_att = Some(vk::RenderingAttachmentInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE));
-                }
-                Err(e) => {
-                    self.fail("depth target unavailable", || e);
-                    return;
+                match self.attach_view(&t) {
+                    Ok((v, e, l)) => {
+                        ext = e;
+                        att_layers = att_layers.min(l);
+                        colors[ncolors] = vk::RenderingAttachmentInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE);
+                        ncolors += 1;
+                    }
+                    Err(e) => { self.fail("color target unavailable", || e); return; }
                 }
             }
+            if let Some(t) = self.rec.depth_target {
+                match self.attach_view(&t) {
+                    Ok((v, e, l)) => {
+                        ext = e;
+                        att_layers = att_layers.min(l);
+                        depth_att = Some(vk::RenderingAttachmentInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE));
+                    }
+                    Err(e) => { self.fail("depth target unavailable", || e); return; }
+                }
+                has_stencil = self.images.get(&t.resource).is_some_and(|i| fmt::has_stencil(i.fmt));
+            }
         }
-        let has_stencil = self.rec.depth_target.and_then(|t| self.images.get(&t.resource)).is_some_and(|i| fmt::has_stencil(i.fmt));
         let (vp, sc) = viewport::rects(&self.rec.viewports, &self.rec.scissors, ext);
         let topo = pipestate::topology(self.rec.topology);
         if crate::envc!("VKB_TRACE").is_ok() {
@@ -2784,7 +2782,7 @@ impl VulkanBackend {
         let mut rects: Option<(Vec<u64>, u64)> = None;
         if self.rec.topology == 17 && !rect_gs {
             if let DrawCall::Draw { vertex_count, start_vertex, .. } = call {
-                let (slots, floats) = (self.built[&id].vb_slots.clone(), self.built[&id].vb_floats);
+                let (slots, floats) = (self.built[&id].vb_slots, self.built[&id].vb_floats);
                 let n = (vertex_count / 3).min(64);
                 if vertex_count / 3 > 64 {
                     // Our expansion's cap, not the console's: the rectangles past 64 are not drawn (rule 32).
@@ -2792,7 +2790,7 @@ impl VulkanBackend {
                 }
                 if slots.is_empty() {
                     rects = Some((vec![], 0));
-                } else if slots == [0] {
+                } else if slots.is_slot_zero_only() {
                     let v = self.rec.vertex_views[0];
                     let need = (u64::from(start_vertex) + 3 * u64::from(n)) * v.map_or(0, |v| u64::from(v.stride));
                     // The compute pass reads the vertices by raw device address, unbounded: a run (or a view)
@@ -2838,23 +2836,16 @@ impl VulkanBackend {
         }
         let topo = if rects.is_some() { vk::PrimitiveTopology::TRIANGLE_STRIP } else { topo };
         unsafe {
-            let mut ri = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: ext }).layer_count(if att_layers == u32::MAX { 1 } else { att_layers }).color_attachments(&colors);
-            if let Some(d) = depth_att.as_ref() {
-                ri = ri.depth_attachment(d);
-                if has_stencil {
-                    ri = ri.stencil_attachment(d);
+            if !merged && !(keep && self.same_pass()) {
+                let mut ri = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: ext }).layer_count(if att_layers == u32::MAX { 1 } else { att_layers }).color_attachments(&colors[..ncolors]);
+                if let Some(d) = depth_att.as_ref() {
+                    ri = ri.depth_attachment(d);
+                    if has_stencil { ri = ri.stencil_attachment(d); }
                 }
-            }
-            if self.qstats {
-                self.vk.cmd_reset_query_pool(cb, self.qpool, 0, 1);
-            }
-            let keep = self.precise && self.merge_pass && !self.qstats;
-            if !(keep && self.same_pass()) {
+                if self.qstats { self.vk.cmd_reset_query_pool(cb, self.qpool, 0, 1); }
                 self.vk.cmd_begin_rendering(cb, &ri);
                 self.prof_render_pass(ext);
-                if keep {
-                    self.pass_open = Some((self.rec.targets.clone(), self.rec.depth_target));
-                }
+                if keep { self.pass_open = Some((self.rec.targets.clone(), self.rec.depth_target, ext)); }
             }
             if self.qstats {
                 self.vk.cmd_begin_query(cb, self.qpool, 0, vk::QueryControlFlags::empty());
@@ -2867,10 +2858,10 @@ impl VulkanBackend {
             self.rec.list_state.record(&self.vk, cb, self.pipelines.get(&id).and_then(|p| p.graphics.as_deref()), topo, call_kind_mesh, &vp, &sc, &mut self.pstate);
             // Before the vertex binds: a pipeline without dynamic strides in between took them (a mesh
             // draw binds no vertex buffers and counts as one).
-            self.rec.list_state.set.pipeline(!call_kind_mesh && pipejob::strides_dynamic(self.built[&id].vb_slots.len()));
+            let vb_slots = self.built[&id].vb_slots;
+            self.rec.list_state.set.pipeline(!call_kind_mesh && pipejob::strides_dynamic(vb_slots.len()));
             if !call_kind_mesh {
-                let slots = self.built[&id].vb_slots.clone();
-                for s in slots {
+                for s in vb_slots.iter() {
                     // Bound with at most its run (reads 0 past it, robustness2); a cut one is counted (spans review #7).
                     let vv = self.rec.vertex_views[s as usize];
                     let (buf, off, size, stride) = match vv.and_then(|v| self.span(v.address, u64::from(v.size), "vertex buffer past its buffer object run").map(|l| (l, v))) {
@@ -3009,10 +3000,11 @@ impl VulkanBackend {
             self.threads_x = threads[0];
         }
         let cb = self.pre_op(cb, "op: dispatch");
-        let words = self.push_block(Stage::Compute, &tr);
+        let (push_words, push_len) = self.push_block(Stage::Compute, &tr);
+        let words = &push_words[..push_len];
         self.threads_x = 0;
         if self.watched(id) {
-            self.watch_dump(id, &words);
+            self.watch_dump(id, words);
         }
         unsafe {
             self.bind_cached(cb, vk::PipelineBindPoint::COMPUTE, pipeline, layout);
@@ -3136,8 +3128,8 @@ impl VulkanBackend {
 
     fn watch_dump(&mut self, id: u64, words: &[u32]) {
             eprintln!("[watch] pipeline {id:#x} push words {words:x?}");
-            let start = self.rec.bound_heaps.iter().filter_map(|i| self.heaps.get(i)).find(|x| x.kind == 0).map_or(0, |x| x.start);
-            for (k, t) in self.rec.root_tables.clone() {
+            let start = self.rec.cbv_heap_start;
+            for (k, t) in self.rec.all_root_tables() {
                 let base = (t.wrapping_sub(start) / 32) as u32;
                 eprintln!("[watch] table {k:?} handle {t:#x} slot {base}");
                 for j in 0..10u32 {
@@ -3164,7 +3156,7 @@ impl VulkanBackend {
                     }
                 }
             }
-            eprintln!("[watch] consts {:?}", self.rec.root_consts);
+            eprintln!("[watch] consts {:?}", self.rec.all_root_consts());
             // Root constants a shader may use as heap indices (bindless): the slot each names,
             // read as an index and as a byte offset (the D3D12 listing shows both readings).
             for w in words.iter().copied().filter(|&w| w != 0 && w < (1 << 26)) {
@@ -3182,7 +3174,7 @@ impl VulkanBackend {
                     }
                 }
             }
-            eprintln!("[watch] root views {:x?}; zero_buf {:x?}", self.rec.root_views, self.zero_buf.as_ref().map(|z| z.addr));
+            eprintln!("[watch] root views {:x?}; zero_buf {:x?}", self.rec.all_root_views(), self.zero_buf.as_ref().map(|z| z.addr));
             let (mut zero, mut nonzero, mut shown) = (0, 0, 0);
             let mut keys: Vec<_> = self.slot_dbg.keys().copied().collect();
             keys.sort();
@@ -3532,21 +3524,18 @@ impl Backend for VulkanBackend {
     }
 
     fn set_heaps(&mut self, h: &[Id]) {
-        self.rec.bound_heaps = h.to_vec();
+        self.rec.bound_heaps.clear();
+        self.rec.bound_heaps.extend_from_slice(h);
+        self.rec.cbv_heap_start = h.iter().filter_map(|i| self.heaps.get(i)).find(|x| x.kind == 0).map_or(0, |x| x.start);
     }
     fn set_pipeline(&mut self, p: Id) {
         self.rec.cur_pipeline = p;
     }
     fn set_root_constants(&mut self, stage: Stage, slot: u32, offset: u32, values: &[u32]) {
-        let e = self.rec.root_consts.entry((stage, slot)).or_default();
-        let end = offset as usize + values.len();
-        if e.len() < end {
-            e.resize(end, 0);
-        }
-        e[offset as usize..end].copy_from_slice(values);
+        self.rec.set_root_constants(stage, slot, offset, values);
     }
     fn set_root_table(&mut self, stage: Stage, slot: u32, handle: u64) {
-        self.rec.root_tables.insert((stage, slot), handle);
+        self.rec.set_root_table(stage, slot, handle);
     }
     fn set_root_view(&mut self, stage: Stage, slot: u32, address: u64) {
         if let Some(c) = crate::envc!("VKB_COVER").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
@@ -3554,11 +3543,12 @@ impl Backend for VulkanBackend {
                 eprintln!("[cover] root view {stage:?}{slot} = {address:#x} (<=16MiB before {c:#x}) pipeline {:#x}", self.rec.cur_pipeline);
             }
         }
-        self.rec.root_views.insert((stage, slot), address);
+        self.rec.set_root_view(stage, slot, address);
     }
 
     fn set_targets(&mut self, t: &[TargetRef], depth: Option<TargetRef>) {
-        self.rec.targets = t.to_vec();
+        self.rec.targets.clear();
+        self.rec.targets.extend_from_slice(t);
         // The read-only planes of the DSV: the draws' depth writes and stencil write mask
         // (`pipestate::ListState::record`, as vkd3d-proton command.c:15350).
         let ro = depth.as_ref().and_then(|d| d.desc).map_or((false, false), |w| viewdesc::dsv_read_only(&w));
@@ -3569,10 +3559,12 @@ impl Backend for VulkanBackend {
         self.rec.depth_target = depth;
     }
     fn set_viewports(&mut self, v: &[frame::d3d::Viewport]) {
-        self.rec.viewports = v.to_vec();
+        self.rec.viewports.clear();
+        self.rec.viewports.extend_from_slice(v);
     }
     fn set_scissors(&mut self, r: &[frame::d3d::Rect]) {
-        self.rec.scissors = r.to_vec();
+        self.rec.scissors.clear();
+        self.rec.scissors.extend_from_slice(r);
     }
     fn set_topology(&mut self, t: u32) {
         self.rec.topology = t;

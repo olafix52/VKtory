@@ -1135,17 +1135,29 @@ impl Live {
                 Call::GraphicsTable { slot, handle } => be.set_root_table(Graphics, slot, handle),
                 Call::ComputeConstant { slot, value, offset } => be.set_root_constants(Compute, slot, offset, &[value]),
                 Call::GraphicsConstant { slot, value, offset } => be.set_root_constants(Graphics, slot, offset, &[value]),
-                Call::ComputeConstants { slot, count, values, offset } => be.set_root_constants(Compute, slot, offset, &u32s_n(values, count)),
-                Call::GraphicsConstants { slot, count, values, offset } => be.set_root_constants(Graphics, slot, offset, &u32s_n(values, count)),
+                Call::ComputeConstants { slot, count, values, offset } => with_u32s_n(values, count, |s| be.set_root_constants(Compute, slot, offset, s)),
+                Call::GraphicsConstants { slot, count, values, offset } => with_u32s_n(values, count, |s| be.set_root_constants(Graphics, slot, offset, s)),
                 Call::ComputeView { slot, address } => be.set_root_view(Compute, slot, address),
                 Call::GraphicsView { slot, address } => be.set_root_view(Graphics, slot, address),
                 Call::IndexBuffer(v) => be.set_index_buffer(v),
                 Call::VertexBuffers { start, views, .. } => be.set_vertex_buffers(start, &views),
                 Call::Targets { count, handles, single, depth } => {
-                    let hs: Vec<u64> = if single && !handles.is_empty() { (0..u64::from(count)).map(|i| handles[0] + i * 128).collect() } else { handles.iter().copied().take(count as usize).collect() };
-                    let rts: Vec<TargetRef> = hs.iter().map(|&h| self.target(&c.targets, h, false, seq)).collect();
+                    let n = (count as usize).min(if single && !handles.is_empty() { count as usize } else { handles.len() });
                     let d = depth.map(|h| self.target(&c.targets, h, true, seq));
-                    self.be.set_targets(&rts, d)
+                    if n <= 8 {
+                        let mut rts = [TargetRef { handle: 0, resource: 0, desc: None, depth: false }; 8];
+                        for (i, slot) in rts[..n].iter_mut().enumerate() {
+                            let h = if single { handles[0] + i as u64 * 128 } else { handles[i] };
+                            *slot = self.target(&c.targets, h, false, seq);
+                        }
+                        self.be.set_targets(&rts[..n], d);
+                    } else {
+                        let rts: Vec<TargetRef> = (0..n).map(|i| {
+                            let h = if single { handles[0] + i as u64 * 128 } else { handles[i] };
+                            self.target(&c.targets, h, false, seq)
+                        }).collect();
+                        self.be.set_targets(&rts, d);
+                    }
                 }
                 Call::ClearRtv { handle, color, rects } => {
                     let t = self.target(&c.targets, handle, false, seq);
@@ -1222,8 +1234,19 @@ fn monotonic_ns() -> u64 {
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
-fn u32s_n(b: &[u8], n: u32) -> Vec<u32> {
-    b.chunks_exact(4).take(n as usize).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+#[inline]
+fn with_u32s_n(b: &[u8], n: u32, f: impl FnOnce(&[u32])) {
+    let k = (n as usize).min(b.len() / 4);
+    if k <= 64 {
+        let mut buf = [0u32; 64];
+        for (i, c) in b.chunks_exact(4).take(k).enumerate() {
+            buf[i] = u32::from_le_bytes(c.try_into().unwrap());
+        }
+        f(&buf[..k]);
+    } else {
+        let v: Vec<u32> = b.chunks_exact(4).take(k).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        f(&v);
+    }
 }
 
 /// The texture provider: description from the CREATE event, contents detiled from title memory now.
