@@ -9,7 +9,6 @@
 //! = pipeline`) and D3D12's `ID3D12GraphicsCommandList::Reset`: no heaps, roots, buffers or targets,
 //! the default viewports, topology, stencil reference and blend factor, and the list's initial pipeline.
 
-use crate::fx::{FxNew, HashMap};
 use crate::pipestate;
 use frame::backend::{Stage, TargetRef};
 
@@ -17,24 +16,41 @@ use frame::backend::{Stage, TargetRef};
 /// state has the same.
 pub const DEFAULT_TOPOLOGY: u32 = 4;
 
-/// Root parameter slots kept in flat per-stage arrays (`0..64`); higher slots spill to a map.
+/// Root parameter slots per stage, and root constant words per slot: D3D12's limits (a root signature
+/// is at most 64 DWORDs, so it has at most 64 parameters, and one constants parameter at most 64
+/// words). Deliberately no second path past them: the title cannot pass more, so a higher slot or
+/// word is broken input and fails loudly (`beyond_d3d12`, AGENTS.md rule 32), never a guess.
 pub const ROOT_SLOTS: usize = 64;
-const INLINE_CONSTS: usize = 16;
 
-/// Compact `Copy` list of vertex buffer slot indices (`0..16`) a graphics pipeline binds.
+/// Vertex buffer slots kept per pipeline and per list (`vertex_views`). D3D12 allows 32
+/// (D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT); this backend keeps 16 and reports a pipeline that
+/// uses more (`VbSlots::from_iter`), so the cap is never silent.
+pub const VB_SLOTS: usize = 16;
+
+/// Reports input past a limit that is handled on purpose by refusing it (rule 32): the text names
+/// the limit and says the missing path is a decision, so the log does not read as a forgotten case.
+#[track_caller]
+pub fn beyond_d3d12(what: &str, detail: impl FnOnce() -> String) {
+    umem::loud::fail(what, || format!("{} (deliberately unhandled: past the D3D12 limit, see listrec.rs ROOT_SLOTS / VB_SLOTS)", detail()));
+}
+
+/// Compact `Copy` list of vertex buffer slot indices (`0..VB_SLOTS`) a graphics pipeline binds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VbSlots {
-    slots: [u8; 16],
+    slots: [u8; VB_SLOTS],
     len: u8,
 }
 
 impl VbSlots {
+    /// A slot at or past `VB_SLOTS` fails loudly and is left out (the draw reads 0 there, robustness2).
     pub fn from_iter(iter: impl IntoIterator<Item = u32>) -> Self {
         let mut out = Self::default();
         for s in iter {
-            if (out.len as usize) < out.slots.len() && s < 16 {
+            if (s as usize) < VB_SLOTS && (out.len as usize) < VB_SLOTS {
                 out.slots[out.len as usize] = s as u8;
                 out.len += 1;
+            } else {
+                beyond_d3d12("vertex buffer slot past the 16 this backend keeps", || format!("slot {s}, {} kept", out.len));
             }
         }
         out
@@ -61,68 +77,6 @@ impl VbSlots {
     }
 }
 
-struct ConstSlot {
-    len: u16,
-    inline: [u32; INLINE_CONSTS],
-    extra: Vec<u32>,
-}
-
-impl ConstSlot {
-    const fn empty() -> Self {
-        Self { len: 0, inline: [0; INLINE_CONSTS], extra: Vec::new() }
-    }
-
-    #[inline]
-    fn set(&mut self, offset: u32, values: &[u32]) {
-        let off = offset as usize;
-        let end = off + values.len();
-        let cur = self.len as usize;
-        if cur <= INLINE_CONSTS && end <= INLINE_CONSTS {
-            if off > cur {
-                self.inline[cur..off].fill(0);
-            }
-            self.inline[off..end].copy_from_slice(values);
-            if end > cur {
-                self.len = end as u16;
-            }
-            return;
-        }
-        if cur <= INLINE_CONSTS {
-            self.extra.clear();
-            self.extra.extend_from_slice(&self.inline[..cur]);
-        }
-        if self.extra.len() < end {
-            self.extra.resize(end, 0);
-        }
-        self.extra[off..end].copy_from_slice(values);
-        self.len = self.extra.len().min(u16::MAX as usize) as u16;
-    }
-
-    #[inline]
-    fn get(&self, dword: u32) -> u32 {
-        let idx = dword as usize;
-        let len = self.len as usize;
-        if idx >= len {
-            return 0;
-        }
-        if len <= INLINE_CONSTS {
-            self.inline[idx]
-        } else {
-            self.extra.get(idx).copied().unwrap_or(0)
-        }
-    }
-
-    fn as_slice(&self) -> &[u32] {
-        let len = self.len as usize;
-        if len <= INLINE_CONSTS { &self.inline[..len] } else { &self.extra[..len] }
-    }
-
-    #[inline]
-    fn clear(&mut self) {
-        self.len = 0;
-    }
-}
-
 #[inline]
 fn stage_idx(s: Stage) -> usize {
     match s {
@@ -136,21 +90,45 @@ fn stage_of(i: usize) -> Stage {
     if i == 0 { Stage::Graphics } else { Stage::Compute }
 }
 
+/// `slot` as an index into the per-stage arrays; a slot past D3D12's 64 fails loudly.
+#[inline]
+#[track_caller]
+fn root_slot(what: &str, stage: Stage, slot: u32) -> Option<usize> {
+    if (slot as usize) < ROOT_SLOTS {
+        Some(slot as usize)
+    } else {
+        beyond_d3d12(what, || format!("{stage:?} slot {slot}"));
+        None
+    }
+}
+
+/// Each set bit of `mask`, lowest first.
+fn bits(mut mask: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        (mask != 0).then(|| {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            i
+        })
+    })
+}
+
+
 pub struct ListRec {
     /// The pipeline draws and dispatches use (the list's initial pipeline after a reset).
     pub cur_pipeline: u64,
     pub bound_heaps: Vec<u64>,
     /// Cached CBV/SRV/UAV heap start from `set_heaps` (`kind == 0`).
     pub cbv_heap_start: u64,
-    root_consts: Box<[[ConstSlot; ROOT_SLOTS]; 2]>,
+    /// Root constants per stage and slot. Each list is kept across resets (cleared, its memory
+    /// kept), so recording allocates nothing once the slots have been used; `root_consts_set` says
+    /// which slots this list set.
+    root_consts: [[Vec<u32>; ROOT_SLOTS]; 2],
     root_consts_set: [u64; 2],
-    root_consts_hi: HashMap<(Stage, u32), Vec<u32>>,
     root_tables: [[u64; ROOT_SLOTS]; 2],
     root_tables_set: [u64; 2],
-    root_tables_hi: HashMap<(Stage, u32), u64>,
     root_views: [[u64; ROOT_SLOTS]; 2],
     root_views_set: [u64; 2],
-    root_views_hi: HashMap<(Stage, u32), u64>,
     pub targets: Vec<TargetRef>,
     pub depth_target: Option<TargetRef>,
     pub viewports: Vec<frame::d3d::Viewport>,
@@ -171,15 +149,12 @@ impl ListRec {
             cur_pipeline: 0,
             bound_heaps: vec![],
             cbv_heap_start: 0,
-            root_consts: Box::new(std::array::from_fn(|_| std::array::from_fn(|_| ConstSlot::empty()))),
+            root_consts: std::array::from_fn(|_| std::array::from_fn(|_| Vec::new())),
             root_consts_set: [0; 2],
-            root_consts_hi: HashMap::new(),
             root_tables: [[0; ROOT_SLOTS]; 2],
             root_tables_set: [0; 2],
-            root_tables_hi: HashMap::new(),
             root_views: [[0; ROOT_SLOTS]; 2],
             root_views_set: [0; 2],
-            root_views_hi: HashMap::new(),
             targets: vec![],
             depth_target: None,
             viewports: vec![],
@@ -192,144 +167,77 @@ impl ListRec {
         }
     }
 
-    #[inline]
     pub fn set_root_constants(&mut self, stage: Stage, slot: u32, offset: u32, values: &[u32]) {
-        let s = stage_idx(stage);
-        if (slot as usize) < ROOT_SLOTS {
-            let i = slot as usize;
-            let bit = 1u64 << i;
-            if self.root_consts_set[s] & bit == 0 {
-                self.root_consts_set[s] |= bit;
-                self.root_consts[s][i].clear();
-            }
-            self.root_consts[s][i].set(offset, values);
-        } else {
-            let e = self.root_consts_hi.entry((stage, slot)).or_default();
-            let end = offset as usize + values.len();
-            if e.len() < end {
-                e.resize(end, 0);
-            }
-            e[offset as usize..end].copy_from_slice(values);
+        let Some(i) = root_slot("root constants slot past D3D12's 64", stage, slot) else { return };
+        let end = offset as usize + values.len();
+        if end > ROOT_SLOTS {
+            beyond_d3d12("root constants past D3D12's 64 words", || format!("{stage:?} slot {slot} words {offset}..{end}"));
+            return;
         }
+        let s = stage_idx(stage);
+        let c = &mut self.root_consts[s][i];
+        if self.root_consts_set[s] & (1 << i) == 0 {
+            self.root_consts_set[s] |= 1 << i;
+            c.clear();
+        }
+        if c.len() < end {
+            c.resize(end, 0);
+        }
+        c[offset as usize..end].copy_from_slice(values);
     }
 
     #[inline]
     pub fn root_const(&self, stage: Stage, slot: u32, dword: u32) -> u32 {
         let s = stage_idx(stage);
-        if (slot as usize) < ROOT_SLOTS {
-            let i = slot as usize;
-            if self.root_consts_set[s] & (1u64 << i) == 0 {
-                return 0;
-            }
-            self.root_consts[s][i].get(dword)
-        } else {
-            self.root_consts_hi.get(&(stage, slot)).and_then(|c| c.get(dword as usize)).copied().unwrap_or(0)
-        }
+        let set = (slot as usize) < ROOT_SLOTS && self.root_consts_set[s] & (1 << slot) != 0;
+        if set { self.root_consts[s][slot as usize].get(dword as usize).copied().unwrap_or(0) } else { 0 }
     }
 
     #[inline]
     pub fn set_root_table(&mut self, stage: Stage, slot: u32, handle: u64) {
+        let Some(i) = root_slot("root table slot past D3D12's 64", stage, slot) else { return };
         let s = stage_idx(stage);
-        if (slot as usize) < ROOT_SLOTS {
-            let i = slot as usize;
-            self.root_tables_set[s] |= 1u64 << i;
-            self.root_tables[s][i] = handle;
-        } else {
-            self.root_tables_hi.insert((stage, slot), handle);
-        }
+        self.root_tables_set[s] |= 1 << i;
+        self.root_tables[s][i] = handle;
     }
 
     #[inline]
     pub fn root_table(&self, stage: Stage, slot: u32) -> u64 {
         let s = stage_idx(stage);
-        if (slot as usize) < ROOT_SLOTS {
-            let i = slot as usize;
-            if self.root_tables_set[s] & (1u64 << i) == 0 { 0 } else { self.root_tables[s][i] }
-        } else {
-            self.root_tables_hi.get(&(stage, slot)).copied().unwrap_or(0)
-        }
+        let set = (slot as usize) < ROOT_SLOTS && self.root_tables_set[s] & (1 << slot) != 0;
+        if set { self.root_tables[s][slot as usize] } else { 0 }
     }
 
     #[inline]
     pub fn set_root_view(&mut self, stage: Stage, slot: u32, address: u64) {
+        let Some(i) = root_slot("root view slot past D3D12's 64", stage, slot) else { return };
         let s = stage_idx(stage);
-        if (slot as usize) < ROOT_SLOTS {
-            let i = slot as usize;
-            self.root_views_set[s] |= 1u64 << i;
-            self.root_views[s][i] = address;
-        } else {
-            self.root_views_hi.insert((stage, slot), address);
-        }
+        self.root_views_set[s] |= 1 << i;
+        self.root_views[s][i] = address;
     }
 
     /// Distinguishes an explicitly bound address `0` (`Some(0)`) from an unset slot (`None`).
     #[inline]
     pub fn root_view(&self, stage: Stage, slot: u32) -> Option<u64> {
         let s = stage_idx(stage);
-        if (slot as usize) < ROOT_SLOTS {
-            let i = slot as usize;
-            (self.root_views_set[s] & (1u64 << i) != 0).then(|| self.root_views[s][i])
-        } else {
-            self.root_views_hi.get(&(stage, slot)).copied()
-        }
+        ((slot as usize) < ROOT_SLOTS && self.root_views_set[s] & (1 << slot) != 0).then(|| self.root_views[s][slot as usize])
     }
 
     pub fn all_root_views(&self) -> Vec<((Stage, u32), u64)> {
-        let mut out = Vec::new();
-        for s in 0..2 {
-            let mut m = self.root_views_set[s];
-            while m != 0 {
-                let i = m.trailing_zeros() as usize;
-                m &= m - 1;
-                out.push(((stage_of(s), i as u32), self.root_views[s][i]));
-            }
-        }
-        for (&k, &v) in &self.root_views_hi {
-            out.push((k, v));
-        }
-        out
+        (0..2).flat_map(|s| bits(self.root_views_set[s]).map(move |i| ((stage_of(s), i as u32), self.root_views[s][i]))).collect()
     }
 
     pub fn all_root_tables(&self) -> Vec<((Stage, u32), u64)> {
-        let mut out = Vec::new();
-        for s in 0..2 {
-            let mut m = self.root_tables_set[s];
-            while m != 0 {
-                let i = m.trailing_zeros() as usize;
-                m &= m - 1;
-                out.push(((stage_of(s), i as u32), self.root_tables[s][i]));
-            }
-        }
-        for (&k, &v) in &self.root_tables_hi {
-            out.push((k, v));
-        }
-        out
+        (0..2).flat_map(|s| bits(self.root_tables_set[s]).map(move |i| ((stage_of(s), i as u32), self.root_tables[s][i]))).collect()
     }
 
     pub fn all_root_consts(&self) -> Vec<((Stage, u32), Vec<u32>)> {
-        let mut out = Vec::new();
-        for s in 0..2 {
-            let mut m = self.root_consts_set[s];
-            while m != 0 {
-                let i = m.trailing_zeros() as usize;
-                m &= m - 1;
-                out.push(((stage_of(s), i as u32), self.root_consts[s][i].as_slice().to_vec()));
-            }
-        }
-        for (&k, v) in &self.root_consts_hi {
-            out.push((k, v.clone()));
-        }
-        out
+        (0..2).flat_map(|s| bits(self.root_consts_set[s]).map(move |i| ((stage_of(s), i as u32), self.root_consts[s][i].clone()))).collect()
     }
 
     #[cfg(test)]
     pub fn has_no_roots(&self) -> bool {
-        self.root_consts_set == [0; 2]
-            && self.root_tables_set == [0; 2]
-            && self.root_views_set == [0; 2]
-            && self.root_consts_hi.is_empty()
-            && self.root_tables_hi.is_empty()
-            && self.root_views_hi.is_empty()
+        self.root_consts_set == [0; 2] && self.root_tables_set == [0; 2] && self.root_views_set == [0; 2]
     }
 
     /// Back to the state a list starts with, keeping the allocations (~200 lists a present).
@@ -338,26 +246,10 @@ impl ListRec {
         self.vertex_views = Default::default();
         self.bound_heaps.clear();
         self.cbv_heap_start = 0;
-        for s in 0..2 {
-            let mut m = self.root_consts_set[s];
-            while m != 0 {
-                let i = m.trailing_zeros() as usize;
-                m &= m - 1;
-                self.root_consts[s][i].clear();
-            }
-        }
+        // Only the bits are cleared: a slot's constants are emptied when it is next set, keeping its memory.
         self.root_consts_set = [0; 2];
         self.root_tables_set = [0; 2];
         self.root_views_set = [0; 2];
-        if !self.root_consts_hi.is_empty() {
-            self.root_consts_hi.clear();
-        }
-        if !self.root_tables_hi.is_empty() {
-            self.root_tables_hi.clear();
-        }
-        if !self.root_views_hi.is_empty() {
-            self.root_views_hi.clear();
-        }
         self.targets.clear();
         self.depth_target = None;
         self.viewports.clear();
@@ -383,11 +275,8 @@ mod tests {
         r.bound_heaps.push(1);
         r.cbv_heap_start = 0x5000;
         r.set_root_constants(Stage::Graphics, 0, 0, &[1, 2]);
-        r.set_root_constants(Stage::Compute, 70, 1, &[9]);
         r.set_root_table(Stage::Compute, 1, 3);
-        r.set_root_table(Stage::Graphics, 71, 8);
         r.set_root_view(Stage::Graphics, 2, 4);
-        r.set_root_view(Stage::Compute, 72, 12);
         let t = TargetRef { handle: 1, resource: 5, desc: None, depth: false };
         r.targets.push(t);
         r.depth_target = Some(TargetRef { depth: true, ..t });
@@ -409,37 +298,34 @@ mod tests {
     }
 
     #[test]
-    fn root_arrays_handle_gaps_spills_zero_views_and_hi_slots() {
+    fn roots_keep_gaps_zero_views_and_refuse_past_d3d12() {
         let mut r = ListRec::new();
         assert_eq!(r.root_view(Stage::Graphics, 0), None);
         r.set_root_view(Stage::Graphics, 0, 0);
         assert_eq!(r.root_view(Stage::Graphics, 0), Some(0));
-        r.set_root_view(Stage::Compute, 64, 0xdead);
-        assert_eq!(r.root_view(Stage::Compute, 64), Some(0xdead));
 
-        // Gap zeroing before offset, then spilling past INLINE_CONSTS (16).
+        // A gap before the offset reads 0; a later write past the end grows the slot.
         r.set_root_constants(Stage::Graphics, 1, 2, &[10, 20]);
         assert_eq!(r.root_const(Stage::Graphics, 1, 0), 0);
-        assert_eq!(r.root_const(Stage::Graphics, 1, 2), 10);
-        assert_eq!(r.root_const(Stage::Graphics, 1, 3), 20);
-        r.set_root_constants(Stage::Graphics, 1, 15, &[77, 88]);
-        assert_eq!(r.root_const(Stage::Graphics, 1, 2), 10);
-        assert_eq!(r.root_const(Stage::Graphics, 1, 14), 0);
-        assert_eq!(r.root_const(Stage::Graphics, 1, 15), 77);
-        assert_eq!(r.root_const(Stage::Graphics, 1, 16), 88);
+        assert_eq!((r.root_const(Stage::Graphics, 1, 2), r.root_const(Stage::Graphics, 1, 3)), (10, 20));
+        r.set_root_constants(Stage::Graphics, 1, 62, &[77, 88]);
+        assert_eq!((r.root_const(Stage::Graphics, 1, 2), r.root_const(Stage::Graphics, 1, 61)), (10, 0));
+        assert_eq!((r.root_const(Stage::Graphics, 1, 62), r.root_const(Stage::Graphics, 1, 63)), (77, 88));
 
-        // Overwriting low offsets after spilling past INLINE_CONSTS must update `extra`, not stale `inline`.
-        r.set_root_constants(Stage::Graphics, 1, 2, &[111, 222]);
-        assert_eq!(r.root_const(Stage::Graphics, 1, 2), 111);
-        assert_eq!(r.root_const(Stage::Graphics, 1, 3), 222);
-        assert_eq!(r.root_const(Stage::Graphics, 1, 16), 88);
+        // Past D3D12's limits: refused (loudly), nothing stored.
+        r.set_root_view(Stage::Compute, 64, 0xdead);
+        assert_eq!(r.root_view(Stage::Compute, 64), None);
+        r.set_root_constants(Stage::Graphics, 2, 63, &[1, 2]);
+        assert_eq!(r.root_const(Stage::Graphics, 2, 63), 0);
+        assert!(umem::loud::count("root view slot past D3D12's 64") >= 1);
+        assert!(umem::loud::count("root constants past D3D12's 64 words") >= 1);
 
-        // Reset clears old const values even when the same slot is written later at an offset.
+        // A reset forgets the old values even when the same slot is written again at an offset.
         r.reset(0);
         assert_eq!(r.root_view(Stage::Graphics, 0), None);
         r.set_root_constants(Stage::Graphics, 1, 5, &[99]);
-        assert_eq!(r.root_const(Stage::Graphics, 1, 2), 0);
-        assert_eq!(r.root_const(Stage::Graphics, 1, 5), 99);
+        assert_eq!((r.root_const(Stage::Graphics, 1, 2), r.root_const(Stage::Graphics, 1, 5)), (0, 99));
+        assert_eq!(r.root_const(Stage::Graphics, 1, 62), 0);
     }
 
     #[test]
@@ -451,5 +337,9 @@ mod tests {
         let multi = VbSlots::from_iter([0, 2, 5]);
         assert!(!multi.is_slot_zero_only());
         assert_eq!(multi.iter().collect::<Vec<_>>(), vec![0, 2, 5]);
+        // A slot this backend does not keep is left out loudly, never silently.
+        let past = VbSlots::from_iter([1, 16, 3]);
+        assert_eq!(past.iter().collect::<Vec<_>>(), vec![1, 3]);
+        assert!(umem::loud::count("vertex buffer slot past the 16 this backend keeps") >= 1);
     }
 }

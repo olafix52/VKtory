@@ -1142,22 +1142,18 @@ impl Live {
                 Call::IndexBuffer(v) => be.set_index_buffer(v),
                 Call::VertexBuffers { start, views, .. } => be.set_vertex_buffers(start, &views),
                 Call::Targets { count, handles, single, depth } => {
-                    let n = (count as usize).min(if single && !handles.is_empty() { count as usize } else { handles.len() });
-                    let d = depth.map(|h| self.target(&c.targets, h, true, seq));
-                    if n <= 8 {
-                        let mut rts = [TargetRef { handle: 0, resource: 0, desc: None, depth: false }; 8];
-                        for (i, slot) in rts[..n].iter_mut().enumerate() {
-                            let h = if single { handles[0] + i as u64 * 128 } else { handles[i] };
-                            *slot = self.target(&c.targets, h, false, seq);
-                        }
-                        self.be.set_targets(&rts[..n], d);
-                    } else {
-                        let rts: Vec<TargetRef> = (0..n).map(|i| {
-                            let h = if single { handles[0] + i as u64 * 128 } else { handles[i] };
-                            self.target(&c.targets, h, false, seq)
-                        }).collect();
-                        self.be.set_targets(&rts, d);
+                    let given = if single && !handles.is_empty() { count as usize } else { (count as usize).min(handles.len()) };
+                    if given > 8 {
+                        crate::listrec::beyond_d3d12("more than D3D12's 8 render targets", || format!("{given} targets; the first 8 kept"));
                     }
+                    let n = given.min(8);
+                    let mut rts = [TargetRef { handle: 0, resource: 0, desc: None, depth: false }; 8];
+                    for (i, slot) in rts[..n].iter_mut().enumerate() {
+                        let h = if single { handles[0] + i as u64 * 128 } else { handles[i] };
+                        *slot = self.target(&c.targets, h, false, seq);
+                    }
+                    let d = depth.map(|h| self.target(&c.targets, h, true, seq));
+                    self.be.set_targets(&rts[..n], d)
                 }
                 Call::ClearRtv { handle, color, rects } => {
                     let t = self.target(&c.targets, handle, false, seq);
@@ -1234,19 +1230,20 @@ fn monotonic_ns() -> u64 {
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
+/// Root constant words of a call (at most D3D12's 64 per parameter): `f` gets them from a stack
+/// buffer. More is refused loudly and the call dropped (`listrec::beyond_d3d12`), never cut short.
 #[inline]
 fn with_u32s_n(b: &[u8], n: u32, f: impl FnOnce(&[u32])) {
     let k = (n as usize).min(b.len() / 4);
-    if k <= 64 {
-        let mut buf = [0u32; 64];
-        for (i, c) in b.chunks_exact(4).take(k).enumerate() {
-            buf[i] = u32::from_le_bytes(c.try_into().unwrap());
-        }
-        f(&buf[..k]);
-    } else {
-        let v: Vec<u32> = b.chunks_exact(4).take(k).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        f(&v);
+    if k > crate::listrec::ROOT_SLOTS {
+        crate::listrec::beyond_d3d12("root constants past D3D12's 64 words", || format!("{k} words in one call (dropped)"));
+        return;
     }
+    let mut buf = [0u32; crate::listrec::ROOT_SLOTS];
+    for (w, c) in buf.iter_mut().zip(b.chunks_exact(4).take(k)) {
+        *w = u32::from_le_bytes(c.try_into().unwrap());
+    }
+    f(&buf[..k]);
 }
 
 /// The texture provider: description from the CREATE event, contents detiled from title memory now.
