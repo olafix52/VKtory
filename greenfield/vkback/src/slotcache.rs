@@ -3,7 +3,7 @@
 //! A hash map of slot addresses cost a cache miss per lookup, about six million a second in the
 //! world (live3-cpu p9: 29 % of the renderer thread in one load). Slots are 16 or 32 bytes apart
 //! and a draw reads neighbouring ones, so the cache is paged: a 4 KiB page of title memory is one
-//! array of 256 entries, and the last page used is kept at hand.
+//! array of 256 entries, and the 16 pages used last are kept at hand (one per low page-number bits).
 
 use crate::fx::FxMap;
 
