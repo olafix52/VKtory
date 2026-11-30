@@ -330,6 +330,7 @@ pub struct VulkanBackend {
     heaps: HashMap<u64, Heap>,
     /// The view heaps' (start, end) addresses, for `slot_index` (a lookup per slot read).
     pub(crate) view_heaps: Vec<(u64, u64)>,
+    pub(crate) primary_view_heap: (u64, u64),
     // state
     pub tm: Option<tmem::TitleMemory>,
     tex: Option<TexProvider>,
@@ -380,12 +381,8 @@ pub struct VulkanBackend {
     /// them; the buffer the copies live in.
     exact: exact::Homes,
     exact_buf: Option<Buf>,
-    /// Slots whose t255 entries (stride, view address) are not 0 (`write_buffer`).
-    buffer_slots: crate::slotcache::SlotBits,
-    /// Slots whose reads may act on a depth twin or a copy of an unaligned view (`slot_read_at`):
-    /// set where a slot gets a twin (`twin_slots`), a copy (`exact_view`) or an image with a twin
-    /// (`slot_set`, `depth_twin`); cleared by `slot_reset`. A set bit only means "look".
-    read_hooks: crate::slotcache::SlotBits,
+    /// Packed per-slot flags (`slotcache::FLAG_*`): read hooks, buffer stride entry, shown image, pending retry.
+    pub(crate) slot_flags: crate::slotcache::SlotFlags,
     /// A slot whose zero stride entries `slot_reset` owes until its write ends (`write_slot`).
     stride_owed: Option<u32>,
     /// Copies of unordered views to write back after the op (device addresses of the copy, of its
@@ -776,6 +773,7 @@ impl VulkanBackend {
                 built: HashMap::new(),
                 heaps: HashMap::new(),
                 view_heaps: Vec::new(),
+                primary_view_heap: (0, 0),
                 tm,
                 tex: None,
                 placed_ids: HashMap::new(),
@@ -800,8 +798,7 @@ impl VulkanBackend {
                 twin_slots: HashMap::new(),
                 exact: exact::Homes::default(),
                 exact_buf: None,
-                buffer_slots: crate::slotcache::SlotBits::new(SLOT_STRIDES_COUNT),
-                read_hooks: crate::slotcache::SlotBits::new(SLOT_STRIDES_COUNT),
+                slot_flags: crate::slotcache::SlotFlags::new(SLOT_STRIDES_COUNT),
                 stride_owed: None,
                 exact_back: Vec::new(),
                 exact_backs: 0,
@@ -858,7 +855,7 @@ impl VulkanBackend {
                 rect_next: 0,
                 heap_samplers: vec![],
                 touched: vec![],
-                issues: BTreeMap::new(),
+                issues: Default::default(),
                 dispatches: 0,
                 threads_x: 0,
                 indirects: 0,
@@ -1215,23 +1212,29 @@ impl VulkanBackend {
 
     pub fn pf(&self, k: &'static str, t0: impl crate::tick::Stamp) {
         let (d, end) = t0.span();
-        self.pf_span(k, d, Some(end));
+        self.pf_span(k, d, Some(end), 1);
     }
 
     /// A profile count without time.
     pub fn pf_count(&self, k: &'static str) {
-        self.pf_span(k, std::time::Duration::ZERO, None);
+        self.pf_span(k, std::time::Duration::ZERO, None, 1);
+    }
+
+    pub fn pf_count_n(&self, k: &'static str, n: u64) {
+        if n > 0 {
+            self.pf_span(k, std::time::Duration::ZERO, None, n);
+        }
     }
 
     /// Time from elsewhere (other threads, the GPU, a sum of pieces) under a label: counted in its total,
     /// no own time (it is not one span of this thread, so it cannot hold or be held by other labels).
     fn pf_add(&self, k: &'static str, d: std::time::Duration) {
-        self.pf_span(k, d, None);
+        self.pf_span(k, d, None, 1);
     }
 
     /// `d` under label `k`; `end` (profile clock, `tick::Tick::ns`) when it is one span of this thread
     /// that just ended; its own time is `lat::own_time`.
-    fn pf_span(&self, k: &'static str, d: std::time::Duration, end: Option<u64>) {
+    fn pf_span(&self, k: &'static str, d: std::time::Duration, end: Option<u64>, n: u64) {
         crate::selfread::attribute(k);
         let own = end.map_or(std::time::Duration::ZERO, |end| crate::lat::own_time(&mut self.prof_open.borrow_mut(), end, d));
         let mut p = self.prof.borrow_mut();
@@ -1241,13 +1244,13 @@ impl VulkanBackend {
             Some(i) => {
                 let e = &mut p[i];
                 e.t += d;
-                e.n += 1;
+                e.n += n;
                 e.own += own;
                 if i > 0 {
                     p.swap(i, i - 1);
                 }
             }
-            None => p.push(crate::lat::Label { k, t: d, n: 1, own }),
+            None => p.push(crate::lat::Label { k, t: d, n, own }),
         }
     }
 
@@ -1948,10 +1951,6 @@ impl VulkanBackend {
     pub fn trim(&mut self) {
         self.status.clear();
         self.touched.clear();
-    }
-
-    fn slot_index(&self, addr: u64) -> Option<u32> {
-        self.view_heaps.iter().find(|&&(s, e)| addr >= s && addr < e).map(|&(s, _)| ((addr - s) / 32) as u32)
     }
 
     /// Live: whether `id` is a texture filled from title memory that only slots keep alive (not a
@@ -3374,7 +3373,7 @@ impl Backend for VulkanBackend {
                         self.note("shader-visible descriptor heap made over a live one", || ex);
                     }
                     self.heaps.insert(obj.id, Heap { kind: *kind, start: s, count: *count });
-                    self.view_heaps = self.heaps.values().filter(|h| h.kind == 0).map(|h| (h.start, h.start + u64::from(h.count) * 32)).collect();
+                    self.rebuild_view_heaps();
                 }
             }
             Kind::Signature { args, .. } => {
@@ -3441,7 +3440,7 @@ impl Backend for VulkanBackend {
         // `Heap::drop`, which takes the heap out of SHADER_HEAPS (and fork 53126284e /
         // 47747d623, a released heap's state serving the next heap at its address). Counted.
         if let Some(h) = self.heaps.remove(&id) {
-            self.view_heaps = self.heaps.values().filter(|h| h.kind == 0).map(|h| (h.start, h.start + u64::from(h.count) * 32)).collect();
+            self.rebuild_view_heaps();
             self.note("shader-visible descriptor heap released (its slots resolve no more)", || format!("kind {} start {:#x} count {}", h.kind, h.start, h.count));
         }
         // An image goes with its views (a new image may get the same handle), once the GPU is past

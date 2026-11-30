@@ -55,7 +55,7 @@ impl VulkanBackend {
                 self.stride_owed = None;
             }
             if at != 0 {
-                self.buffer_slots.insert(index);
+                self.slot_flags.set(index, slotcache::FLAG_BUFFER);
             }
             self.queue_write(st, u64::from(index) * 4, &0u32.to_le_bytes());
             self.queue_write(st, VIEW_ADDRESSES + u64::from(index) * 8, &at.to_le_bytes());
@@ -93,7 +93,7 @@ impl VulkanBackend {
                 self.stride_owed = None;
             }
             if va != 0 || entry != 0 {
-                self.buffer_slots.insert(index);
+                self.slot_flags.set(index, slotcache::FLAG_BUFFER);
             }
         }
         let stride_now = |be: &mut Self| {
@@ -124,7 +124,7 @@ impl VulkanBackend {
                 return false;
             }
             let kind = if cbv { exact::ExactKind::Constant } else if kind == 0 { exact::ExactKind::Shader } else { exact::ExactKind::Unordered };
-            self.read_hooks.insert(index);
+            self.slot_flags.set(index, slotcache::FLAG_HOOK);
             self.exact_view(index, exact::Key { addr, len, kind });
             return false;
         }
