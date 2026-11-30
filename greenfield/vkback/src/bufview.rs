@@ -128,7 +128,7 @@ impl VulkanBackend {
             self.exact_view(index, exact::Key { addr, len, kind });
             return false;
         }
-        let job = descjob::BufJob { index, kind, cbv, twin, addr, len, texel, entry: st.map(|_| entry) };
+        let job = descjob::BufJob { index, kind, cbv, twin, addr, len, texel, entry: st.map(|_| entry), null_mask: 0 };
         let made = self.run_job(descjob::Job::Buf(job), now);
         if made == descjob::Located::Uncommitted {
             let c = self.tm.as_ref().is_some_and(|t| t.is_committed(addr, 1));

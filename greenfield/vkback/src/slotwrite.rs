@@ -661,7 +661,7 @@ impl VulkanBackend {
         }
     }
 
-    /// Null descriptors at a shader-visible slot, in every binding it can be read through (and its
+    /// Null descriptors at a shader-visible slot, across the bindings written non-null (and its
     /// raw twin).
     pub(crate) fn write_null_slot(&mut self, index: u32) {
         let oob = u64::from(index) >= SLOT_STRIDES_COUNT;
@@ -672,7 +672,10 @@ impl VulkanBackend {
         if self.slot_flags.has(index, slotcache::FLAG_HOOK) || oob {
             self.exact.detach(index, self.serial + 1);
         }
-        self.desc_job(descjob::Job::Null(index));
+        let mask = self.aside_take_dirty(index);
+        if mask != 0 {
+            self.desc_job(descjob::Job::Null { index, mask });
+        }
     }
 }
 

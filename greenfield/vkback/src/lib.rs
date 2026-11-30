@@ -1116,8 +1116,8 @@ impl VulkanBackend {
         if !desccheck::check_slot(binding, index, desc_counts(self.cfg.heap_slots)[binding as usize]) {
             return;
         }
-        let off = self.desc_off(binding, index);
-        let buf = self.dbuf0.buf;
+        self.aside_mark_desc(binding, index);
+        let (off, buf) = (self.desc_off(binding, index), self.dbuf0.buf);
         self.queue_write(buf, off, blob);
     }
 
