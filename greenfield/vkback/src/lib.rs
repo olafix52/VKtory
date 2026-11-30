@@ -1075,8 +1075,8 @@ impl VulkanBackend {
         self.boff[binding as usize] + u64::from(index) * self.dsz[binding as usize]
     }
 
-    /// Queues a write the GPU performs in command order (copied from staging before the next op).
-    fn queue_write(&mut self, buf: vk::Buffer, off: u64, bytes: &[u8]) {
+    /// `queue_write` (descjob.rs) without its `dbuf0` check: for `queue_desc` and the descriptor jobs' sink.
+    pub(crate) fn queue_write_raw(&mut self, buf: vk::Buffer, off: u64, bytes: &[u8]) {
         if self.direct {
             // An Execute's slots made aside: behind the helper's jobs, in order (`descjob`).
             if self.collecting() {
@@ -1118,7 +1118,7 @@ impl VulkanBackend {
         }
         self.aside_mark_desc(binding, index);
         let (off, buf) = (self.desc_off(binding, index), self.dbuf0.buf);
-        self.queue_write(buf, off, blob);
+        self.queue_write_raw(buf, off, blob);
     }
 
     /// Fills a whole descriptor array with one blob (initial state), through staging, immediately.

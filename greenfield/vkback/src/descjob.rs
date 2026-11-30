@@ -57,15 +57,17 @@ pub(crate) const ALL_BINDINGS: u16 = 0x1ff;
 ///   fans a console slot across 9 Vulkan descriptor-buffer bindings (`0..=6` at `index`, plus
 ///   `4`/`5` at `index + RAW_TWIN`), so tracking which bindings were written skips redundant null
 ///   writes to bindings that still hold `null_blobs[b]`.
-/// - Startup state: `null_fill` (`lib.rs:1149`) initializes every slot across all 9 bindings to
-///   `null_blobs[b]`, and `use_direct_descriptors` (`lib.rs:1703`) copies `dbuf0` byte-for-byte,
+/// - Startup state: `null_fill` initializes every slot across all 9 bindings to
+///   `null_blobs[b]`, and `use_direct_descriptors` copies `dbuf0` byte-for-byte,
 ///   so initial mask `0` matches `dbuf0`.
 /// - Marking: every non-null descriptor write to `dbuf0` ORs its binding bits via `queue_desc`
-///   (`lib.rs:1113` -> `aside_mark_desc`) or `run_job` (`BufJob::write_mask`).
-/// - Clearing: bits clear only when `write_null_slot` (`slotwrite.rs:666` -> `aside_take_dirty`)
+///   (-> `aside_mark_desc`) or `run_job` (`BufJob::write_mask`).
+/// - Clearing: bits clear only when `write_null_slot` (-> `aside_take_dirty`)
 ///   queues `Job::Null { index, mask }` for all dirty bits, or when a synchronous `BufJob` fails
 ///   (`Located::Uncommitted` / `Located::Short`) and nulls `j.null_mask`.
 /// - Fallback: any `index >= RAW_TWIN` returns `ALL_BINDINGS` (`0x1ff`), never skipping a null write.
+/// - Enforced: `queue_write` reports a write to `dbuf0` that comes neither from `queue_desc` nor from a
+///   descriptor job (`queue_write_raw`), so a new writer that would bypass the marks is caught loudly.
 #[derive(Default)]
 pub(crate) struct SlotMasks {
     bits: Vec<u16>,
@@ -601,6 +603,16 @@ impl VulkanBackend {
         s.done < s.sent
     }
 
+    /// Queues a write the GPU performs in command order. Not for the resource descriptor buffer
+    /// (`dbuf0`): its writes go through `queue_desc` or a descriptor job, which keep the per-slot
+    /// dirty-binding marks (`SlotMasks`) that `write_null_slot` relies on; one here is reported.
+    pub(crate) fn queue_write(&mut self, buf: vk::Buffer, off: u64, bytes: &[u8]) {
+        if buf == self.dbuf0.buf {
+            umem::loud::invariant("resource descriptor buffer written past the dirty-binding marks", || format!("+{off:#x} len {}: use queue_desc or a descriptor job", bytes.len()));
+        }
+        self.queue_write_raw(buf, off, bytes);
+    }
+
     #[inline]
     pub(crate) fn aside_mark_desc(&self, binding: u32, index: u32) {
         self.aside.borrow_mut().dirty.mark_desc(binding, index);
@@ -654,7 +666,7 @@ impl VulkanBackend {
         let mem: Option<&umem::Memory> = self.tm.as_ref().map(|t| unsafe { &*Arc::as_ptr(&t.m) });
         let mut notes = Notes::default();
         let bufs = [self.dbuf0.buf, self.dbuf1.buf, self.strides.as_ref().map_or(vk::Buffer::null(), |b| b.buf)];
-        let r = ctx.run(&job, mem, &mut |s, o, b| self.queue_write(bufs[s as usize], o, b), &mut notes);
+        let r = ctx.run(&job, mem, &mut |s, o, b| self.queue_write_raw(bufs[s as usize], o, b), &mut notes);
         if r != Located::Yes
             && let Job::Buf(ref b) = job
         {
