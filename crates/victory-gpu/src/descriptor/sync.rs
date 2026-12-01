@@ -261,7 +261,7 @@ pub(crate) fn sync_heaps() {
     drop(heaps);
     let micros = started.elapsed().as_micros() as u64;
     crate::FRAME_SYNC_US.fetch_add(micros, Relaxed);
-    for (count, n) in SYNCED.iter().zip([pages, looked, mirrored, micros, 0, 0]) {
+    for (count, n) in SYNCED.iter().zip([pages, looked, mirrored, micros]) {
         count.fetch_add(n, Relaxed);
     }
     let [taking, reading, making] = spent;
@@ -298,10 +298,6 @@ fn sync_jobs() -> usize {
 
 const SYNC_PAGES_FINE: usize = 2;
 
-/// Of those mirrored, since the last frame line: no view, a view of an object,
-/// another, a sampler; waited and no draw came.
-static SYNCED_KINDS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
-
 /// What a thread found on its pages of a heap, for [`sync_heaps`].
 #[derive(Default)]
 struct SyncPart {
@@ -322,11 +318,8 @@ const SYNC_PAGES: usize = 8;
 
 /// Since the last frame line, of [`sync_heaps`]: changed pages of placed
 /// shader-visible heaps looked at, slots on them, slots whose record was
-/// not the one last seen and was mirrored, the microseconds it took; then
-/// new records left to the draws that read them through a table, and new
-/// records that waited for one ([`host::HostHeap::copied_wait`]); and the
-/// microseconds submissions waited for it ([`sync_aside`]).
-pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+/// not the one last seen and was mirrored, the microseconds it took.
+pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// The same, of [`SYNCED`]'s pages: those in view memory that was guarded;
 /// bytes read; nanoseconds asking what was written, reading it and comparing
@@ -339,9 +332,8 @@ pub(crate) fn sync_line(frames: f64) {
     #[cfg(windows)]
     sent::line(frames);
     crate::port_descriptors::line(frames);
-    let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    let [pages, looked, mirrored, micros] = [0, 1, 2, 3].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
-    let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     let jobs = [0, 1, 2].map(|i| SYNC_JOBS_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / frames);
     let short = SYNC_SHORT.swap(0, std::sync::atomic::Ordering::Relaxed);
     if pages == 0 {
@@ -358,22 +350,12 @@ pub(crate) fn sync_line(frames: f64) {
     );
     tracing::info!(
         "descriptor records the title copied into its heap as bytes (VICTORY_HEAP_SYNC=0: not looked for): per frame \
-         {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, {:.1} new ones of \
-         draws' tables left to the draws, {:.1} that waited for a draw first, {:.2} ms ({:.2} ms waited for); of the mirrored \
-         {:.0} no views (with those of slots that show none), {:.0} of objects, {:.0} others, {:.0} samplers, {:.0} that waited and no draw came; \
-         {:.1} of the pages guarded views, {:.1} MB read; {:.2} ms asking, {:.2} reading and comparing, {:.2} making",
+         {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, \
+         {:.2} ms; {:.1} of the pages guarded views, {:.1} MB read; {:.2} ms asking, {:.2} reading and comparing, {:.2} making",
         pages as f64 / frames,
         looked as f64 / frames,
         mirrored as f64 / frames,
-        tabled as f64 / frames,
-        later as f64 / frames,
         micros as f64 / 1000.0 / frames,
-        waited as f64 / 1000.0 / frames,
-        kinds[0],
-        kinds[1],
-        kinds[2],
-        kinds[3],
-        kinds[4],
         split[0] / frames,
         split[1] / (1 << 20) as f64 / frames,
         split[2] / 1e6 / frames,
