@@ -3886,7 +3886,7 @@ impl Backend for VulkanBackend {
         }
         // Live never reads the issues per list (the replay report that did is gone; the non-live branch
         // goes with the other `live == false` paths, TASKS "Retire the file-capture toolchain").
-        let issues = if self.live { BTreeMap::new() } else { self.issues.iter().map(|(k, v)| (k.clone(), v.n)).collect() };
+        let issues = if self.live { BTreeMap::new() } else { self.issues.iter().map(|(k, v)| (k.to_owned(), v.n)).collect() };
         self.list_start = (self.dispatches, self.draws, self.indirects, issues);
         // Taped for the recording threads in live batches (tape.rs); per-op mode submits real ones itself.
         self.vk.list_taping.set(self.vk.taping(self.live && self.batch && !self.qstats && self.submitter.is_some()));
@@ -3920,7 +3920,7 @@ impl Backend for VulkanBackend {
             for (k, v) in self.issues.iter().filter(|_| !self.live) {
                 let d = v.n - is0.get(k).copied().unwrap_or(0);
                 if d > 0 {
-                    st.issues.insert(k.clone(), d);
+                    st.issues.insert(k.to_owned(), d);
                 }
             }
         }
