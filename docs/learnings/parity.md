@@ -107,7 +107,7 @@ for it. vkback must now do that work itself. Update a row in the same commit tha
   | slot is not a view | 29/72k/1.4M | constant-like words in the heap (`[3f800000, 0, 0]`) | nulled as D3D12; expected |
   | buffer view of address 0 (null) | 1/75k/79k | `slot N len 0` | mirrored (victory-gpu null) |
   | pipeline skipped (structure builder) | 4.8k/21k/34k | 26 pipelines | VKB_NO_RTBUILD, known |
-  | census: depth view stand-in format | 2.7k/11.5k/11.5k | 8 pipelines, D16S8 | diagnostic, 0 real mismatches |
+  | census: depth view stand-in format | 2.7k/11.5k/11.5k | 8 pipelines, D16S8 | diagnostic, 0 real mismatches; census removed 2026-12-01 (issue #125) |
   | buffer view shorter than one element after the cut | 42/239/244 | `0xd9xxxxx+0x0` zero-length views | nulled; as victory-gpu `buffer_view_ok` (count 0) |
   | texture upload from memory umem does not back (staged) | 42/180/180 | 3 (the hair tables) | done (textures-5) |
   | buffer view over memory that is not committed | 1/147/212 | only `(made aside)` | **unexamined: descjob.rs hides them** |

@@ -466,8 +466,10 @@ to translate or compile new shaders are exempt and reported separately.
   `Source::None` ("texture without contents (no address (null placed view) and not in host.bin)", ~400-450 a run,
   constant after load) and vkback makes the image without a fill, so a draw sampling one reads whatever the arena
   memory held. Find whether any draw samples them, and what the console reads at address 0; then the same null
-  descriptor, or a loud failure if it can't happen on the console. (The XOR render targets and depth in the same
-  list are host-rendered, `docs/learnings/xor-swizzle.md`: no contents to fill.)
+  descriptor, or a loud failure if it can't happen on the console. The XOR render targets and depth in the same
+  list ("texture without contents (render target or depth in an XOR swizzle mode)", ~690 a run) are host-rendered
+  (`docs/learnings/xor-swizzle.md`): fine only if no draw reads one before its first GPU write; check that too
+  (on the console such a read sees the title memory's bytes, here an unfilled image).
 - **Start:** `greenfield/vkback/src/slotwrite.rs`, `greenfield/vkback/src/imgview.rs`,
   `greenfield/frame/src/texture.rs` (`Source::None`), `greenfield/vkback/src/fill.rs`.
 
