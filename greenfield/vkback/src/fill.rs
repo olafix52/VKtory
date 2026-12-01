@@ -672,11 +672,22 @@ impl VulkanBackend {
         }
     }
 
+    /// [`record_fill_phases`] inside a gpuprof span of its own: a mark's time runs to the next mark of the
+    /// same `cb_gen`, and the setup or taped buffer is not the open list's, so the fills take a generation
+    /// of their own and the list's marks after them a new one (no span pairs across the two buffers).
+    pub(crate) fn record_fill_phases_marked(&mut self, cb: vk::CommandBuffer, work: &[FillWork]) {
+        self.cb_gen += 1;
+        self.mark(cb, "op: texture refresh");
+        self.record_fill_phases(cb, work);
+        self.mark(cb, "end");
+        self.cb_gen += 1;
+    }
+
     /// Replay: the fills as one submission, waited for.
     pub(crate) fn record_fill_phases_now(&mut self, work: &[FillWork]) -> Result<(), String> {
         self.record_setup(|_, _| {})?;
         let Some(cb) = self.setup else { return Err("no setup command buffer".into()) };
-        self.record_fill_phases(cb, work);
+        self.record_fill_phases_marked(cb, work);
         Ok(())
     }
 

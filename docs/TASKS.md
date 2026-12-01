@@ -285,8 +285,17 @@ to translate or compile new shaders are exempt and reported separately.
   ~4.0 GB, 1,189 images; the title's targets at its own resolution, not the window's), so not a leak, but half of
   an 8 GB card before any texture. Not known yet: whether the 300 ms of recording is waiting for memory (image
   memory or arena blocks waited for) or work.
-  #111 (the GTT line no longer counts free arena-block bytes as used) may reduce the refusals here: recheck both
-  8 GB reports on main after 1325b2f.
+  #111 (the GTT line no longer counts free arena-block bytes as used): **Rechecked on: 1325b2f (#103, RX 6650 XT):
+  much better**, "a bit more than 50 %" of the cell's textures visible; `texture refused (VRAM budget)` stops
+  growing (quiet in the window, 56,567 total). Still growing: `refill put off: none of its memory is mapped`
+  (+2,047 a window) and `title memory partly unmapped` (+2,155): textures whose title memory the title streamed out,
+  kept at their last fill or zero. That is the next part for 8 GB. #106 not rechecked yet.
+  **Rechecked on: d1d6f39 (#103, RX 6650 XT, 150 s in):** refusals still quiet (48,210 total); `refill put off`
+  +3,644 and `partly unmapped` +3,855 a window. VRAM 9,801/8,176 MB, GTT 12,414/13,674 MB (use/budget). The renderer
+  waited 7.0 s of the 150 s at presents for deferred remaps (2,491 released, 17.9 ms each, longest 220 ms), and
+  umem's mapping locks took 290 ms a 1.2 s window across threads (`umem/src/mapping.rs:261` 167 ms). The player saw
+  fps drop from ~7 to ~5. That is a single look, inside the 4.2-7.5 fps spread of the 1325b2f run's own windows, so
+  not shown to be a regression yet. #110 (one xmem view per page, more mappings) is the change in between to A/B.
 - **Start:** `greenfield/vkback/src/slotwrite.rs` ("texture refused (VRAM budget)"), `greenfield/vkback/src/residency.rs`,
   `greenfield/vkback/src/arena.rs`; "Memory placement: VRAM vs GTT" above.
 
@@ -849,16 +858,8 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
 
 ### Failing and flaky tests
 - **Goal:** a clean test run.
-- **Known:** an xmem test is flaky (failed 1 of 2; the save-game link test runs anywhere since #105); the victory-gpu
-  root-signature tests (see Slim victory-gpu).
-  **The flaky xmem test found a real bug (issue/PR #109):** in `a_title_thread_goes_on_using_the_rest_of_a_view` a
-  title thread increments a counter on page 0 of a view while pages 3, 2, 1 are unmapped and mapped again; about 1 run
-  in 10 the thread reads an *older* value of its own counter (exact-equality assertion fails with a stale read; the
-  other flake, `stop` set before the thread started, is a test race and fixed in #109). An older value means a write
-  to page 0 was lost while other pages of the same view were remapped. On the console the page is never given up
-  (the test's own doc), so this is title memory losing a write: likely the remap rebuilds or copies the view's
-  mapping instead of touching only the remapped pages. Rule 32: find and fix it; the assertion stays exact.
-  Start: `crates/victory-hle/src/modules/xmem.rs` (`XMemMapPhysicalPages` with a null page list on part of a view).
+- **Known:** the victory-gpu root-signature tests (see Slim victory-gpu). Fixed today: the save-game link test runs
+  anywhere (#105); the flaky xmem test was a real lost write on partial unmaps, fixed by one view per page (#109, #110).
 - **Start:** `crates/victory-hle/src/modules/xgamesave.rs`, `crates/victory-hle/src/modules/xmem.rs`.
 
 ---
@@ -907,8 +908,30 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
   index (that would scale with RDNA2's bigger descriptors). The RX 9060 XT faults (`0x1e800000`, `0x1e96a000`) are
   5-6.4 MiB past the same end. Its cursor image freezes after the loss on X11 (xmonad), probably the GPU
   reset's effect on the display; a clean quit leaves it fine.
+  **Cause found (2026-12-01, `docs/learnings/cbv-twin-fault.md`):** a shader reads a constant buffer it picked from
+  the heap; the translator (`raw_twin`) moved that read to the raw-twin index 2^21 + i, but it stays a CBV handle, so
+  dxil-spirv reads binding 6 (uniform buffers, the last binding) at 2^21 + i, where vkback keeps nothing. Binding 6
+  has 1,245,184 x 16 B, so slot 2^21 is exactly 13 MiB past the descriptor buffer's end on both cards. Before #34
+  (binding 6 at 2^22 slots) the same reads hit the null fill: those constants silently read as zeros. 639 of 4,552
+  translations had the access. The Series X rare loss on post-#34 builds is the same bug (data-dependent branch);
+  the older one-time fault before #34 is not explained by it. **Fix:** branch `ss75-devloss` (`raw_twin` moves only
+  raw reads; TRANSLATOR_VERSION 13), merged: Series S boat and prison 120 world s each, no fault (main faulted at
+  present ~920); validation run without new errors; Series X picture gates prison and boat pass. Rechecks wanted:
+  the RX 9060 XT and RX 6650 XT Series S runs of issue #75, and a long Series X run. What stays open here is the
+  older one-time fault from before #34.
 - **Start:** `greenfield/vkback/src/desccheck.rs`, `greenfield/vkback/src/cbpool.rs`;
   `docs/learnings/cmdpool-fault.md`, `docs/learnings/device-loss.md`.
+
+### View-index clamps to slots that no longer exist
+- **Goal:** a garbage heap index in a translated shader reads a null, never past its binding.
+- **Known (from the #75 debugging, not seen in a run):** the translator still clamps view indices to 2^21-1
+  (`set_view_heap_limit`, "the null slot below the twins") and twin indices to `(2^21-1) | 2^21`, but since #34 the
+  typed bindings hold only the title's 1,245,184 slots. An index in [heap_slots, 2^21) reads past its binding: for
+  binding 6 past the descriptor buffer's end (stride entries are 0 there, so the constant-buffer branch runs), for
+  bindings 0-3 into the next binding (another descriptor type); twin indices overrun binding 4 into binding 5. Idea:
+  one shared heap size (victory-shader constant asserted equal to vkback's `HEAP_SLOTS`) with one real null slot per
+  binding.
+- **Start:** `crates/victory-shader/src/emit/shader.rs` (`view_heap_limit`, `raw_views`), `greenfield/vkback/src/layout.rs`.
 
 ### Renderer failure handling
 - **Goal:** a stopped renderer ends the process with the reason in the log and the exit code, instead of leaving the

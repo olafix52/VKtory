@@ -118,6 +118,9 @@ Requirements:
 - `glslc` (shaderc) for vkback's helper shaders.
 - git, cmake, ninja and a C++17 compiler for dxil-probe (built once).
 - Proton (Experimental or 10+).
+- A per-process memory-map limit well above 210,000 (`sysctl vm.max_map_count`). The title maps its memory in
+  ~150,000-210,000 pieces at world entry; 1,048,576, the default on most current distributions and on SteamOS, is
+  enough. An older default of 65,530 is below what a run uses (not tested what happens then: expect mapping failures).
 - Your own copy of the title, and the BCPack format tables (below).
 
 ```sh

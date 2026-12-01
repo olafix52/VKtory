@@ -7997,20 +7997,29 @@ impl<'a> Lower<'a> {
 
     /// The heap index to read descriptor `src` at, `index` being the title's:
     /// for a buffer read as raw bytes, through a table or picked from the
-    /// heap itself (or picked and read as a constant buffer), the host's raw
-    /// twin of that slot ([`super::shader::raw_views`]), whose reads end where
-    /// the view does. Everything else (textures, typed buffers, tables'
-    /// constant buffers) stays in place. And whether it is a twin's (inside
-    /// the host's heap).
+    /// heap itself, the host's raw twin of that slot
+    /// ([`super::shader::raw_views`]), whose reads end where the view does.
+    /// Everything else (textures, typed buffers, constant buffers, picked or
+    /// from a table) stays in place. And whether it is a twin's (inside the
+    /// host's heap).
+    ///
+    /// Not constant buffers: a picked slot read as one (its stride entry is 0:
+    /// a constant buffer view, or no buffer view at all) is read through the
+    /// host's constant-buffer binding, and vkback keeps only the title's slots
+    /// there; a slot of that binding holds the slot's constant buffer view or
+    /// that binding's null, the very bytes a twin would hold. Read at the twin
+    /// index, the load reached 2^21 slots into that binding: past the end of
+    /// the descriptor buffer once the binding was cut to the title's slots
+    /// (a GPU page fault 13 MiB past its end, issue #75), the binding's null
+    /// fill (zeros instead of the constants) before.
     ///
     /// Tables too: a view that does not begin on 16 bytes cannot be raw, and
     /// a pixel program of the main pass (3711fdad456538a1, stopped at in the
     /// device losses of runs n03 and n04) reads a structured one of 8 byte
     /// elements at 8 as raw bytes per lane.
     fn raw_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {
-        // Raw and constant buffers (DXIL resource kinds 11 and 13).
+        // Raw buffers (DXIL resource kind 11).
         const RAW: u32 = 11;
-        const CONSTANT: u32 = 13;
         let first = super::shader::raw_views();
         let picked = |leaf: &&Source| {
             let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
@@ -8019,11 +8028,9 @@ impl<'a> Lower<'a> {
             self.scalar
                 .get(load)
                 .and_then(|a| self.x.native.layout.get(a.param))
-                .is_some_and(|p| {
-                    p.root == RootType::ResourceHeap || (p.root == RootType::Table && props.0 & 0xFF == RAW)
-                })
+                .is_some_and(|p| matches!(p.root, RootType::ResourceHeap | RootType::Table))
         };
-        if first == 0 || sampler || !matches!(props.0 & 0xFF, RAW | CONSTANT) || !src.leaves().iter().all(picked) {
+        if first == 0 || sampler || props.0 & 0xFF != RAW || !src.leaves().iter().all(picked) {
             return (index, false);
         }
         let c = self.cur;
