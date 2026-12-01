@@ -18,7 +18,9 @@ impl VulkanBackend {
         };
         let (off, len) = (first * esize, (num * esize).min(rsize.saturating_sub(first * esize)));
         // VKB_WATCH_SHADER: the decoded view next to its description (`watch_dump`).
-        if let Some(d) = self.slot_dbg.get_mut(&index) {
+        if !self.slot_dbg.is_empty()
+            && let Some(d) = self.slot_dbg.get_mut(&index)
+        {
             d.push_str(&format!(" => buffer {:#x}+{len:#x} entry {entry:#x}", base + off));
         }
         // One `locate_span` for the view, its raw twin and its texel form (`write_buffer`; where

@@ -95,7 +95,7 @@ use frame::d3d::{ResourceDesc, TexLoc};
 use frame::hostbin::{self, HostIndex};
 use frame::indirect::IndirectKind;
 use frame::objects::{Kind, Object, PipelineInfo};
-use frame::views::{Resolved, View};
+use frame::views::{ResolvedRef, ViewRef};
 use shader::{Tools, Translated};
 use fx::{FxNew, HashMap, HashSet};
 use std::collections::BTreeMap;

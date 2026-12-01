@@ -23,7 +23,7 @@ use frame::decode::{self, Call, Create};
 use frame::objects::{Kind, ObjectTable};
 use frame::scan::SlotRead;
 use frame::texture::{self, TexKey, TextureInfo};
-use frame::views::{Resolved, TargetRecord, ViewTable};
+use frame::views::{ResolvedRef, TargetRecord, ViewTable};
 use crate::fx::{FxNew, HashMap};
 use std::sync::{Arc, Mutex};
 use vicrec::event::{Entry, Event, Parsed};
@@ -945,37 +945,11 @@ impl Live {
         self.held.retain(|_, h| !h.is_empty());
     }
 
-    fn resolve(&self, words: [u32; 3]) -> Resolved {
-        self.table.resolve(words)
-    }
-
     /// The object alive now, made known to the backend on first use.
     /// Makes the object alive at `seq` in the backend if it is not yet; whether there is one.
     /// (Called for every object a list call names: no clone unless it is new.)
     fn obj(&mut self, id: u64, seq: u64) -> Option<()> {
-        if id == 0 {
-            return None;
-        }
-        // Made in the backend and not gone since: the common case, one Fx lookup.
-        if self.known.contains(&id) {
-            return Some(());
-        }
-        let o = self.objects.get(id, seq)?;
-        let made_at = o.created;
-        if !self.created.contains(&(id, o.created)) {
-            let o = o.clone();
-            self.created.insert((id, o.created));
-            if let Kind::Resource(r) = &o.kind
-                && r.desc.is_some_and(|d| !d.is_buffer())
-            {
-                self.stats.textures_uploaded += 1;
-            }
-            self.be.create_object(&o);
-        }
-        if o_latest_alive(&self.objects, id, made_at) {
-            self.known.insert(id);
-        }
-        Some(())
+        ensure_obj(&self.objects, &mut self.known, &mut self.created, &mut self.stats, &mut self.be, id, seq)
     }
 
     /// The target at `handle` from the record the call read (`records`, sent with it; the slot
@@ -1315,7 +1289,42 @@ fn provide(meta: &Mutex<HashMap<u64, ResMeta>>, k: &TexKey) -> Option<(TextureIn
 }
 
 
-/// The bottom-of-pipe value writes of a list's calls, last value per address (timestamps aside).
+/// Makes `id` known to `be` at `seq` if not yet present; separated from `Live::obj` so
+/// `slot_reads_inner` can split field borrows while `resolved` borrows `Live::table`.
+fn ensure_obj(
+    objects: &ObjectTable,
+    known: &mut crate::fx::FxSet<u64>,
+    created: &mut crate::fx::FxSet<(u64, u64)>,
+    stats: &mut LiveStats,
+    be: &mut VulkanBackend,
+    id: u64,
+    seq: u64,
+) -> Option<()> {
+    if id == 0 {
+        return None;
+    }
+    // Made in the backend and not gone since: the common case, one Fx lookup.
+    if known.contains(&id) {
+        return Some(());
+    }
+    let o = objects.get(id, seq)?;
+    let made_at = o.created;
+    if !created.contains(&(id, o.created)) {
+        let o = o.clone();
+        created.insert((id, o.created));
+        if let Kind::Resource(r) = &o.kind
+            && r.desc.is_some_and(|d| !d.is_buffer())
+        {
+            stats.textures_uploaded += 1;
+        }
+        be.create_object(&o);
+    }
+    if o_latest_alive(objects, id, made_at) {
+        known.insert(id);
+    }
+    Some(())
+}
+
 /// Whether the latest object of `id` is the one made at `created` and not gone.
 fn o_latest_alive(objects: &ObjectTable, id: u64, created: u64) -> bool {
     objects.latest(id).is_some_and(|o| o.gone.is_none() && o.created == created)
