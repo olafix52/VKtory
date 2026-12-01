@@ -147,7 +147,8 @@ impl Live {
             };
             match (slot, cache_words) {
                 (Some(c), true) => *c = r.words,
-                (Some(c), false) => *c = [0; 3],
+                // `remove`, not a zero store: an odd address's entry goes (zeros would read as a hit).
+                (Some(_), false) => self.slot_cache.remove(r.addr),
                 (None, true) => self.slot_cache.insert(r.addr, r.words),
                 (None, false) => {}
             }
