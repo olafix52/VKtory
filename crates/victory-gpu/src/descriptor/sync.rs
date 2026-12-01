@@ -33,9 +33,9 @@ impl<'a> Sink<'a> {
         self.0.first_look()
     }
 
-    /// Slot `index` at `handle`: sent to vkback.
-    fn take(self, index: u32, handle: u64) {
-        self.0.send(index, handle);
+    /// Batch-sends changed slots at `indices` (`start + index * step`) to vkback.
+    fn send_batch(self, indices: &[u32], start: u64, step: u64, out: &mut Vec<crate::record::Loose>) {
+        self.0.send_batch(indices, start, step, out);
     }
 }
 
@@ -54,14 +54,12 @@ pub(crate) fn sync_heaps() {
         return;
     }
     let started = std::time::Instant::now();
-    let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut pages, mut looked, mut mirrored) = (0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);
     let mut spent = [0u64; 3];
     let since = |at: std::time::Instant| at.elapsed().as_nanos() as u64;
-    let mut kinds = [0u64; 5];
     let mut job_ns = [0u64; 3];
     let mut short = 0u64;
-    let mut wait: Vec<u32> = Vec::new();
     let frame = crate::frame::current();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
@@ -74,9 +72,7 @@ pub(crate) fn sync_heaps() {
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(sink.count());
-        let (pages_a_job, records_a_job) = sync_jobs();
-        // Those of the changed pages, made together at the end.
-        let mut make: Vec<u32> = Vec::new();
+        let pages_a_job = sync_jobs();
         // Ranges of the heap to look at, and whether a range is one the
         // fallback of renderer port #2 looks at whole.
         let mut parts: Vec<(usize, usize, bool)> = Vec::new();
@@ -215,22 +211,20 @@ pub(crate) fn sync_heaps() {
                     records
                 };
                 let at = std::time::Instant::now();
-                for &index in &changed {
-                    let at = (u64::from(index) - first) as usize * step as usize;
-                    let word = |n: usize| {
-                        records
-                            .get(at + 4 * n..at + 4 * n + 4)
+                if check {
+                    for &index in &changed {
+                        let off = (u64::from(index) - first) as usize * step as usize;
+                        let word = records
+                            .get(off..off + 4)
                             .and_then(|b| b.try_into().ok())
-                            .map_or(0, u32::from_le_bytes)
-                    };
-                    if check {
+                            .map_or(0, u32::from_le_bytes);
                         // Renderer port #2's fallback: what no mark told of.
-                        crate::port_descriptors::missed(index, start + u64::from(index) * step, !samplers && word(0) == VIEW_TAG, false);
+                        crate::port_descriptors::missed(index, start + u64::from(index) * step, !samplers && word == VIEW_TAG, false);
                     }
-                    // Every changed slot goes to vkback with the next Execute, as live3's
-                    // `resync_title_writes` sent them. `SentSlots::send` itself leaves out empty
-                    // slots never sent.
-                    out.make.push(index);
+                }
+                if !changed.is_empty() {
+                    out.mirrored += changed.len() as u64;
+                    sink.send_batch(&changed, start, step, &mut out.loose);
                 }
                 out.ns[2] += since(at);
                 if let Some(began) = checking {
@@ -241,21 +235,17 @@ pub(crate) fn sync_heaps() {
         });
         phase.end();
         drop(copied);
+        let mut loose_batches: Vec<Vec<crate::record::Loose>> = Vec::with_capacity(found.len());
         for part in found {
-            let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
+            let part = part.into_inner().unwrap_or_else(|e| e.into_inner());
             pages += part.pages;
             views += part.views;
             bytes += part.bytes;
             looked += part.looked;
             short += part.short;
-            tabled += part.tabled;
-            kinds[0] += part.nothing;
-            later += part.wait.len() as u64;
-            mirrored += part.make.len() as u64;
-            wait.append(&mut part.wait);
-            make.append(&mut part.make);
-            for (kind, n) in kinds.iter_mut().zip(part.kinds) {
-                *kind += n;
+            mirrored += part.mirrored;
+            if !part.loose.is_empty() {
+                loose_batches.push(part.loose);
             }
             for (ns, n) in job_ns.iter_mut().zip(part.ns) {
                 *ns += n;
@@ -264,28 +254,18 @@ pub(crate) fn sync_heaps() {
         spent[1] += since(began);
         let began = std::time::Instant::now();
         let phase = crate::timeline::span("the heaps' records: made");
-        crate::spread::each_view(true, make.len().div_ceil(records_a_job), &|n| {
-            // (Standalone: a job's slots go to vkback's list together, `record::loose_together`.)
-            crate::record::loose_together(|| {
-                for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
-                    sink.take(index, start + u64::from(index) * step);
-                }
-            });
-        });
+        crate::record::extend_loose(&loose_batches);
         phase.end();
         spent[2] += since(began);
     }
     drop(heaps);
     let micros = started.elapsed().as_micros() as u64;
     crate::FRAME_SYNC_US.fetch_add(micros, Relaxed);
-    for (count, n) in SYNCED.iter().zip([pages, looked, mirrored, micros, tabled, later]) {
+    for (count, n) in SYNCED.iter().zip([pages, looked, mirrored, micros, 0, 0]) {
         count.fetch_add(n, Relaxed);
     }
     let [taking, reading, making] = spent;
     for (count, n) in SYNC_SPLIT.iter().zip([views, bytes, taking, reading, making]) {
-        count.fetch_add(n, Relaxed);
-    }
-    for (count, n) in SYNCED_KINDS.iter().zip(kinds) {
         count.fetch_add(n, Relaxed);
     }
     for (count, n) in SYNC_JOBS_NS.iter().zip(job_ns) {
@@ -303,22 +283,20 @@ static SYNC_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// sorting out the records that changed.
 static SYNC_JOBS_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// Pages and records [`sync_heaps`] gives a thread at a time
-/// (`VICTORY_SYNC_FINE=1`: [`SYNC_PAGES_FINE`] and [`SYNC_AT_A_TIME_FINE`];
-/// otherwise [`SYNC_PAGES`] and [`SYNC_AT_A_TIME`], as before).
+/// Pages [`sync_heaps`] gives a thread at a time
+/// (`VICTORY_SYNC_FINE=1`: [`SYNC_PAGES_FINE`];
+/// otherwise [`SYNC_PAGES`], as before).
 ///
 /// A round for a submission finds a dozen pages or so: by eight a job that
 /// was two jobs, on two of the six threads, while the submission waited
 /// for the round (2 to 3.4 ms at a time, run city4).
-fn sync_jobs() -> (usize, usize) {
+fn sync_jobs() -> usize {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let fine = *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_FINE").is_some_and(|v| v != "0"));
-    if fine { (SYNC_PAGES_FINE, SYNC_AT_A_TIME_FINE) } else { (SYNC_PAGES, SYNC_AT_A_TIME) }
+    if fine { SYNC_PAGES_FINE } else { SYNC_PAGES }
 }
 
 const SYNC_PAGES_FINE: usize = 2;
-
-const SYNC_AT_A_TIME_FINE: usize = 64;
 
 /// Of those mirrored, since the last frame line: no view, a view of an object,
 /// another, a sampler; waited and no draw came.
@@ -331,12 +309,9 @@ struct SyncPart {
     views: u64,
     bytes: u64,
     looked: u64,
-    tabled: u64,
-    nothing: u64,
-    make: Vec<u32>,
-    wait: Vec<u32>,
-    kinds: [u64; 5],
-    /// Nanoseconds reading, comparing, sorting out ([`SYNC_JOBS_NS`]).
+    mirrored: u64,
+    loose: Vec<crate::record::Loose>,
+    /// Nanoseconds reading, comparing, batch-sending ([`SYNC_JOBS_NS`]).
     ns: [u64; 3],
     /// Pages read in place not all there ([`SYNC_SHORT`]).
     short: u64,
@@ -344,9 +319,6 @@ struct SyncPart {
 
 /// Pages [`sync_heaps`] gives a thread at a time.
 const SYNC_PAGES: usize = 8;
-
-/// Records [`sync_heaps`] gives a thread at a time.
-const SYNC_AT_A_TIME: usize = 256;
 
 /// Since the last frame line, of [`sync_heaps`]: changed pages of placed
 /// shader-visible heaps looked at, slots on them, slots whose record was
@@ -378,7 +350,7 @@ pub(crate) fn sync_line(frames: f64) {
     tracing::info!(
         "the heaps' records' jobs per frame (VICTORY_SYNC_FINE={}): on all threads {:.2} ms reading pages, \
          {:.2} comparing (in place: reading too), {:.2} sorting out; {} pages read in place not all there",
-        u8::from(sync_jobs().0 == SYNC_PAGES_FINE),
+        u8::from(sync_jobs() == SYNC_PAGES_FINE),
         jobs[0],
         jobs[1],
         jobs[2],
