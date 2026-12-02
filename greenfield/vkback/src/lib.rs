@@ -313,9 +313,10 @@ pub struct VulkanBackend {
     pub cpu_uploads: (u64, u64),
     /// Render-target views by subresource (one per target, not one per bind).
     attach_cache: HashMap<(ViewKey, u32), vk::ImageView>,
-    /// Heap samplers by description (one per description, not one per slot write).
-    sampler_cache: HashMap<[u32; 13], vk::Sampler>,
-    views: HashMap<ViewKey, vk::ImageView>,
+    /// Heap samplers' descriptor blobs by description: `heap_samplers` owns the `vk::Sampler` handles
+    /// until `Drop`, so cached `vkGetDescriptorEXT` bytes stay valid for the backend's lifetime (rule 17).
+    sampler_cache: HashMap<[u32; 13], Blob>,
+    views: HashMap<ViewKey, imgview::CachedView>,
     /// The keys of `views` by image: an image's views go with it without a scan of every view
     /// (the scan per destroyed or let-go image was 2.5 % of the renderer in the world, p28).
     views_of: HashMap<vk::Image, Vec<ViewKey>>,
@@ -1019,12 +1020,7 @@ impl VulkanBackend {
 
     /// Descriptor blobs (the GPU's own format) for the descriptor types we write.
     fn img_blob(&self, binding: u32, view: vk::ImageView) -> Blob {
-        let (ty, sz) = if binding == 0 { (vk::DescriptorType::SAMPLED_IMAGE, self.dsz[0]) } else { (vk::DescriptorType::STORAGE_IMAGE, self.dsz[1]) };
-        let info = vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL);
-        let mut out = Blob::new(sz);
-        let g = if binding == 0 { vk::DescriptorGetInfoEXT::default().ty(ty).data(vk::DescriptorDataEXT { p_sampled_image: &info }) } else { vk::DescriptorGetInfoEXT::default().ty(ty).data(vk::DescriptorDataEXT { p_storage_image: &info }) };
-        unsafe { self.dbx.get_descriptor(&g, &mut out) };
-        out
+        imgview::img_blob_with(&self.dbx, &self.dsz, binding, view)
     }
 
     fn sampler_blob(&self, s: vk::Sampler) -> Blob {
@@ -3146,13 +3142,13 @@ pub(crate) const DESC_MAX: usize = 64;
 
 /// A descriptor blob (at most [`DESC_MAX`] bytes), without a heap allocation per descriptor.
 #[derive(Clone, Copy)]
-struct Blob {
+pub(crate) struct Blob {
     data: [u8; DESC_MAX],
     len: usize,
 }
 
 impl Blob {
-    fn new(len: u64) -> Blob {
+    pub(crate) fn new(len: u64) -> Blob {
         assert!(len <= DESC_MAX as u64, "descriptor of {len} bytes");
         Blob { data: [0; DESC_MAX], len: len as usize }
     }
@@ -4056,8 +4052,8 @@ impl Drop for VulkanBackend {
                 }
             }
             self.views_of.clear();
-            for (_, v) in self.views.drain() {
-                self.d.dev.destroy_image_view(v, None);
+            for (_, c) in self.views.drain() {
+                self.d.dev.destroy_image_view(c.view, None);
             }
             for (_, i) in self.images.drain() {
                 self.d.dev.destroy_image(i.image, None);

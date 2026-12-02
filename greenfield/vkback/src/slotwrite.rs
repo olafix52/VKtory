@@ -203,23 +203,23 @@ impl VulkanBackend {
                 self.fail("sampler slot past the 2048 of the backend's sampler heap (not written)", || format!("{addr:#x} slot {idx}"));
                 return Exit::Uncached;
             }
-            let q = viewdesc::sampler(w);
             let made = match self.sampler_cache.get(w) {
-                Some(&s) => Ok(s),
+                Some(&blob) => Ok(blob),
                 None => {
+                    let q = viewdesc::sampler(w);
                     let t1 = crate::tick::Tick::now();
                     let made = self.make_sampler(Some(&q), false);
                     self.pf("be:  of which vkCreateSampler (write_view)", t1);
-                    if let Ok(s) = made {
-                        self.sampler_cache.insert(*w, s);
+                    made.map(|s| {
                         self.heap_samplers.push(s);
-                    }
-                    made
+                        let blob = self.sampler_blob(s);
+                        self.sampler_cache.insert(*w, blob);
+                        blob
+                    })
                 }
             };
             match made {
-                Ok(s) => {
-                    let blob = self.sampler_blob(s);
+                Ok(blob) => {
                     let buf = self.dbuf1.buf;
                     let off = u64::from(idx) * self.sampler_size;
                     self.queue_write(buf, off, &blob);
@@ -522,11 +522,11 @@ impl VulkanBackend {
                     self.write_null_slot(index);
                     return Exit::Final("the device cannot store to the view's format, or the image was made without storage usage (noted in uav_key)");
                 };
-                self.view_for(key, depth)
+                self.view_for(key, depth, binding)
             }
         };
         match r {
-            Ok(view) => {
+            Ok(blob) => {
                 let im = if !srv && !self.twin_slots.is_empty() {
                     match self.twin_slots.get(&index) {
                         Some(&k) if k.0 == resource => self.twins.get(&k).map(|t| t.image),
@@ -543,7 +543,6 @@ impl VulkanBackend {
                     self.pf_count("be:   hold_new held a new image's slot (count only)");
                     return Exit::Own("hold_new: uncached there, written again once the GPU passed the batches sent before the image (arena.later)");
                 }
-                let blob = self.img_blob(binding, view);
                 self.queue_desc(binding, index, &blob);
                 self.show_image(index, im);
                 self.slot_flags.set(index, slotcache::FLAG_IMAGE);

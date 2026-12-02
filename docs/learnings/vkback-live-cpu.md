@@ -1,11 +1,13 @@
 # vkback live: where the renderer thread's CPU time goes (world, standalone)
 
-## Current state (2026-12-01)
+## Current state (2026-12-02)
 
 - History of the renderer-CPU work from 419 ms (w10) to about 50 ms p50 (g29/g30) on
   greenfield/live3-cpu and greenfield/main-cpu, then PR #116 (`ViewTable::resolve_ref`,
-  `Paged::slot_mut`), PR #48 (`NotAView` cached), and the primary-heap `slot_reads` fast
-  path (below: renderer CPU 38.1 -> 31.4 ms/frame and 18.4 -> 20.3 fps in the house dock save).
+  `Paged::slot_mut`), PR #48 (`NotAView` cached), the primary-heap `slot_reads` fast
+  path (below: renderer CPU 38.1 -> 31.4 ms/frame and 18.4 -> 20.3 fps in the house dock save),
+  and caching `vkGetDescriptorEXT` blobs for image views (`CachedView` in `self.views`) and
+  heap samplers (`self.sampler_cache`).
 - Lessons still in force: time batches, count per event; a hash map per slot read is a cache
   miss per read (paged array, Fx with the final rotate); vkQueueSubmit is 1.1-1.5 ms in the
   kernel, so a submission thread sends it; an instrument on the measured thread can be the
@@ -290,3 +292,37 @@ prints per-frame medians and draws six frames (`lat.html`; p25 below).
   - `renderer thread on CPU`: `38.92 / 37.23 ms/f` (mean `38.08`) -> `31.98 / 30.87 ms/f` (mean `31.43 ms/f`, `-17.5%`)
   - `aside` helper / submit wait: `10.19 / 9.78` -> `9.17 / 8.17 ms/f`; wait `1.97 / 1.22` -> `1.12 / 0.79 ms/f`
   - Frame rate / median: `17.89 / 18.91 fps` (`55.87 / 52.95 ms`) -> `20.04 / 20.51 fps` (`50.01 / 48.79 ms`, `+10.2% fps`).
+
+## Cached image and sampler descriptor blobs (2026-12-02)
+
+- **Mechanism:** `slotwrite.rs` and `twin.rs` previously called `vkGetDescriptorEXT` (`img_blob` /
+  `sampler_blob`) on every descriptor slot write even when the `vk::ImageView` (`self.views`)
+  or `vk::Sampler` (`self.sampler_cache`) hit its cache. Storing `Blob` alongside `vk::ImageView`
+  in `imgview::CachedView` (indexed `[SRV=0, UAV=1]` since `SAMPLED_IMAGE` and `STORAGE_IMAGE`
+  blobs differ) and storing `Blob` directly in `self.sampler_cache` turns every cache hit into
+  a `copy_from_slice` and skips decoding `viewdesc::sampler` on sampler cache hits.
+- **Measured (`RX 9070 XT`, `Mesa 26.3.1`, base `88d66ae`):**
+  - `boat-sarc0` single baseline vs branch (matched-phase `idx/wv`): lighter `~97.5 -> ~93.0 ns/wv`
+    (`-4.6%`), heavier `~85.6 -> ~83.3 ns/wv` (`-2.7%`).
+  - Interleaved A/B/B/A on `boat-sarc1` (0..140 s world window, `RUN_SECS=230`; one PE hang in
+    the first B2 attempt at frame 876, +3s world, 0 GPU faults in `journalctl -k`, `EXIT 124`,
+    retried cleanly):
+    - `slot_reads at Execute` (`idx`): A `10.77 / 11.45 ms/f` (mean `11.11`) -> B `10.55 / 10.53 ms/f`
+      (mean `10.54 ms/f`, `-5.1%`)
+    - `slot_reads in lists` (`list`): A `4.16 / 4.69 ms/f` (mean `4.43`) -> B `4.33 / 4.15 ms/f`
+      (mean `4.24 ms/f`, `-4.2%`)
+    - `world_wins` `idx_mean`: A `11.02 / 11.92 ms/f` (`99.09 / 107.94 ns/wv`) -> B `10.77 / 10.78 ms/f`
+      (`100.03 / 107.50 ns/wv`)
+    - `renderer busy`: A `34.3 / 36.6 ms/f` -> B `33.3 / 34.4 ms/f`
+    - Frame rate / mean frame time: A `19.27 / 20.52 fps` (`51.9 / 48.7 ms`) -> B `21.09 / 21.57 fps`
+      (`47.4 / 46.4 ms`, GPU busy `33.6 / 32.4` vs `32.7 / 30.7`, so most of the fps spread tracks
+      scene-phase / GPU load rather than `idx` alone).
+- **Keep rationale (rule 24):** Kept because it eliminates redundant `vkGetDescriptorEXT` FFI calls
+  and sampler descriptor decodes on cache hits, removes `img_blob` duplication cleanly (`lib.rs` -4
+  lines, zero toggles), and shows ~`0.5 ms/f` savings on `slot_reads at Execute` without regressions.
+- **Verification (`perf/cache-desc-blobs`):**
+  - Screenshot check on `boat-sarc0` (`2560x1440`): `0` `UNKNOWN` loud errors; `Mean byte A=114.49 B=113.92`, `PSNR=24.15 dB`, `MAE=5.06/255`.
+  - Vulkan validation run on `boat-sarc0` (~125 s world, `1748` presents): `0` new VUIDs (only the
+    4 listed VUIDs in `docs/TASKS.md`: `VUID-VkBufferCreateInfo-size-06409`,
+    `VUID-VkComputePipelineCreateInfo-layout-01687`, `VUID-VkGraphicsPipelineCreateInfo-layout-01688`,
+    `VUID-VkRayTracingPipelineCreateInfoKHR-layout-03428`); `loud.txt`: `3 kind(s), 28 hit(s), 0 without an owner`.
