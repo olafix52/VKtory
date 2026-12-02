@@ -215,10 +215,13 @@ fn live_cover(g: &mut Guards, covers: &mut BTreeMap<usize, usize>, blocks: &[usi
             }
             LIVE_ALIASES[0].fetch_add(1, Relaxed);
             g.aliased.insert(block);
-            // Every view, not up to the first that fails.
+            // Every view, not up to the first that fails. Do not honor the 3 ms `rests()` window
+            // here: `live_protect` re-arms the main block immediately on `live_take_written`, so
+            // resting an alias caused `live_cover` to feed `uncovered` back into `live_written()`
+            // on every Execute even with zero writes (boat-sarc1 Phase 2A: 13k–18k/s self-loop).
             let covered = others.into_iter().fold(true, |all, other| {
                 covers.insert(other / BLOCK, block);
-                protect_alias(g, other / BLOCK) & all
+                protect_alias(g, other / BLOCK, false) & all
             });
             if !covered {
                 uncovered.push(block);
@@ -425,5 +428,34 @@ mod tests {
             VirtualFree(private as *mut _, 0, MEM_RELEASE);
             VirtualFree(given as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn live_protect_alias_ignores_rest_when_asked() {
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            PAGE_READONLY, PAGE_READWRITE, UnmapViewOfFile,
+        };
+        // SAFETY: a pagefile section of one block, mapped read-write and unmapped below.
+        let view = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCK).Value as usize
+        };
+        assert_ne!(view, 0);
+        let block = view / BLOCK;
+        {
+            let mut g = guards();
+            g.opened(block);
+            if !rest().is_zero() {
+                assert!(!protect_alias(&mut g, block, true));
+            }
+            assert!(protect_alias(&mut g, block, false));
+            assert_eq!(protection(view), PAGE_READONLY);
+            let _ = open(&mut g, view, view + BLOCK);
+        }
+        title_memory_unmapping(view, BLOCK);
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
     }
 }

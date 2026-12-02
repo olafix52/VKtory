@@ -1906,6 +1906,7 @@ impl VulkanBackend {
 
     /// A copy read `id`: idle from now on, not since its last slot went.
     fn used_now(&mut self, id: u64) {
+        self.ensure_fresh(id);
         // Row 5 parity question: a partly filled texture used as a copy's source (data, not only sampled).
         self.life.partial_copied += u64::from(self.texw.is_partial(id));
         self.unnamed.touch(id, std::time::Instant::now(), self.frame_no);
@@ -3713,6 +3714,9 @@ impl Backend for VulkanBackend {
         self.ensure_image(dst.resource, true);
         self.ensure_image(src.resource, true);
         self.used_now(src.resource);
+        if matches!(dst.what, frame::d3d::TexLocKind::Subresource(_)) {
+            self.ensure_fresh(dst.resource);
+        }
         self.census_copy_dst(dst.resource);
         self.gpu_wrote(dst.resource);
         use frame::d3d::TexLocKind::*;
@@ -3802,6 +3806,7 @@ impl Backend for VulkanBackend {
     /// that the title does this; the note below counts it (audit A28). If it fires: resolve
     /// through a pass with views in `format`.
     fn resolve(&mut self, dst: Id, dst_sub: u32, src: Id, src_sub: u32, format: u32) {
+        self.used_now(src);
         self.gpu_wrote(dst);
         self.twin_copy_use(dst, src);
         let Some(cb) = self.cb else { return };

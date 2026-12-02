@@ -27,6 +27,13 @@ perf-spikes.md (hand-offs 1-11), gpu-time.md, vkback-live-cpu.md.
   renderer waits for: fences handed 5 ms late change nothing (see "The title's side").
 - **A cut of that cost made frames slower** (not committed): the title delivered sooner, and the texture refills
   grew from 3.5-14 to 32-83 MB a present. The refill loop has no bound of its own (see "The refill loop").
+- **Refill loop root causes & fix (2026-12-02, `perf/texture-refill-loop`, base `4a9dbe5`):** three
+  console-faithful fixes (`vklive` `take_written` on Execute/Present/flush only, `live_cover` ignoring
+  the 3 ms `rests()` window on aliases, and deferring unnamed textures in `TexWatch`/`refresh_dirty`
+  until named or copied) cut `boat-sarc1` refills by **-83.6%** (`5.28M -> 0.86M`), refilled MB by
+  **-55.6%**, `gpu: texture fills` GPU time by **-61.4%**, `tex: refresh dirty` CPU time by **-61.3%**,
+  and `blocks guarded again` by **-74.9%** (overall `boat-sarc1` 140s FPS remained within scene/run
+  variance `19.40 -> 18.67`; `boat-sarc0` refills `-75.1%` / MB `-72%..90%`). See below.
 - fix-2's base costs against main 3feb65cf (one run of main, m1): renderer +4 ms a present (index slots 14.2
   against 11.5, texture refresh 3.5 against 1.3), frame 57.7 against 59.7 ms (mean of four base arms).
 
@@ -155,6 +162,51 @@ shift between runs). Picture gate: see the hand-off.
 - Before the heap-sync cut (or any other title-side cut) can pay: find which textures these are and whether their
   bytes change (hash the source at a refill, count unchanged ones), then decide the bound with the maintainer: once
   a present per texture is a deviation from "the GPU reads memory at the draw" and needs a picture check.
+
+### Measured root causes & console-faithful fix (2026-12-02, base `4a9dbe5`, RX 9070 XT, Mesa 26.3.1)
+
+- **Diagnostic breakdown (temporary counters on `boat-sarc1`, 100 s world):**
+  1. **100% of `live_cover` `uncovered` feedback came from `g.rests()` (`protect_alias`):** `13.5k-18.2k`
+     blocks/s returned `uncovered` from `live_take_written` and were immediately re-injected into
+     `live_written()`, creating a self-feeding fake write loop across batches even without new writes
+     (`fly=0, left=0, fail=0, bad_old=0, rest=13,480..18,173/s`). `live_protect` already re-arms the
+     primary block immediately on `live_take_written`, so honouring the 3 ms `rests()` window on aliases
+     caused `live_cover` to loop on its own `uncovered` entries.
+  2. **Over half of `live_take_written` calls came from `Signal` and `CopyPageMappingsRanges`:** e.g.
+     `exec=418, sig=418, map=36, pres=19, flush=19` per sec — non-sampling queue calls flushed and
+     re-armed guards ~2x per Execute.
+  3. **~73% of all refills were `unnamed` textures (`!self.naming.contains_key(&id)`):** ~75k-87k of
+     ~108k-116k refills per 60-frame window belonged to textures no descriptor slot currently pointed to.
+- **Console-faithful fix (`perf/texture-refill-loop`):**
+  - `crates/victory-gpu/src/vklive.rs`: split `flush_now` from `take_written` so only `Execute`,
+    `Present`, and explicit `flush()` run `live_take_written`; `Signal`, `Wait`, and
+    `CopyPageMappingsRanges` still flush the batch immediately.
+  - `crates/victory-gpu/src/watch.rs` & `watch/live.rs`: pass `honor_rest=false` to `protect_alias`
+    from `live_cover` (keeping `true` for the D3D12 `cover` path), ending the `rests()` self-loop.
+  - `greenfield/vkback/src/{texwatch.rs,refresh.rs,slotwrite.rs,lib.rs}`: move dirty `unnamed`
+    textures (already filled once) into `TexWatch::deferred`; `TexWatch::written`/`tick` keep them
+    out of `dirty` until a slot names them (`slot_set`) or a GPU copy/resolve reads them (`used_now`,
+    `copy_texture_region` Subresource dst) via `ensure_fresh`.
+- **Measured (interleaved A/B/B/A on `boat-sarc1`, 0..140 s world window, `4a9dbe5`):**
+  - `presents` / `refreshed`: A1 `4299` / `5,145,017 (54,109 MB)`, A2 `4780` / `5,413,000 (72,435 MB)`
+    (mean `5,279,009`, `63,272 MB`) -> B1 `4113` / `841,128 (28,305 MB)`, B2 `4601` / `887,409 (27,820 MB)`
+    (mean `864,269`, `28,063 MB`; **-83.6% refills, -55.6% MB**).
+  - `gpu: texture fills` (total / last 5 windows avg): A `10,324 / 11,370 ms` (`5.29M / 5.58M` ops) ->
+    B `3,974 / 4,397 ms` (`994k / 1.06M` ops; **-61.4% GPU fill time, -81.1% fill ops**).
+  - `tex: refresh dirty` (total): A `14,904 / 18,002 ms` -> B `6,412 / 6,331 ms` (**-61.3%**, `-10.1 s`).
+  - `live: ev title memory written` (total): A `2,979 / 3,075 ms` -> B `1,922 / 2,185 ms` (**-32.1%**).
+  - `blocks guarded again` (last 5 s avg): A `24,991 / 18,460/s` -> B `6,180 / 4,747/s` (**-74.9%**).
+  - Frame rate / busy (`boat-sarc1`): A `18.16 / 20.64 fps` (`55.1 / 48.5 ms`, renderer `41.2 / 36.8`,
+    GPU `33.2 / 31.5`) vs B `17.35 / 19.98 fps` (`57.6 / 50.0 ms`, renderer `41.2 / 36.0`, GPU `32.4 / 30.4`):
+    overall fps stays within `boat-sarc1` scene/run variance while `render:slots/descriptors` dominates
+    (`19.0-34.0 s` above 33.3 ms line).
+  - `boat-sarc0` (2 screenshot-check pairs, 110 s launches): `refreshed` dropped `1,232,059 (68,547 MB)`
+    / `1,268,775 (15,051 MB)` -> `305,865 (6,739 MB)` / `317,370 (4,886 MB)` (**-75% refills**); last
+    window `tex: refresh dirty` `146 / 157 ms` -> `69 / 47 ms`; fps `14.5 / 20.6` -> `19.6 / 20.1`.
+  - **Verification:** Screenshot check (`boat-sarc0`, `2560x1440`, +12 s world, visually inspected): clean
+    rendering, no missing/stale textures (`PSNR=19.40 dB` due to idle character head/stance shift;
+    `0` `UNKNOWN` loud errors). VVL (`boat-sarc0`, ~125 s world, `1520` shown): `0` new VUIDs (only the 4
+    listed in `docs/TASKS.md`).
 
 ## Checked and ruled out, or small (maintainer's audit list, 2026-11-28)
 

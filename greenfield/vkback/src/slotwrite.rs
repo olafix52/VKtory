@@ -700,6 +700,13 @@ impl VulkanBackend {
                 slots.dedup();
             }
             self.unnamed.remove(id);
+            if self.texw.is_deferred(id) {
+                if self.index_slots {
+                    self.texw.wake_dirty(id);
+                } else {
+                    self.ensure_fresh(id);
+                }
+            }
         }
     }
 

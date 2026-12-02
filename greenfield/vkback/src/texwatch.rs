@@ -52,6 +52,9 @@ pub struct TexWatch {
     of: HashMap<u64, Entry>,
     /// Textures to fill again, in id order.
     pub dirty: BTreeSet<u64>,
+    /// Dirty textures not currently named by any descriptor slot (`refresh_dirty` defers them
+    /// here so repeated writes do not re-detile unused textures; woken on bind or copy).
+    deferred: std::collections::HashSet<u64>,
     /// Textures whose last refill was refused or failed, and when each is tried again.
     retry: crate::backoff::Backoff,
     /// Refills refused or failed, of those the ones put off although written again (at most one
@@ -174,6 +177,7 @@ impl TexWatch {
             unlink(&mut self.by_dev, a, n, id);
         }
         self.dirty.remove(&id);
+        self.deferred.remove(&id);
         self.retry.done(id);
         self.stale_clear(id);
         self.partial_held.remove(&id);
@@ -237,7 +241,9 @@ impl TexWatch {
     pub fn tick(&mut self, now: u64) {
         let due = self.retry.due(now);
         for id in due.into_iter().filter(|id| self.of.contains_key(id)) {
-            self.dirty.insert(id);
+            if !self.deferred.contains(&id) {
+                self.dirty.insert(id);
+            }
             if !self.hurried.remove(&id) {
                 self.timer.insert(id);
             }
@@ -295,11 +301,41 @@ impl TexWatch {
     /// `id` was filled: no retry is owed. The tries that had failed before, if any.
     pub fn filled(&mut self, id: u64) -> Option<u32> {
         self.stale_clear(id);
+        self.deferred.remove(&id);
         self.partial_held.remove(&id);
         self.hurried.remove(&id);
         let tries = self.retry.done(id)?;
         self.put_off.2 += 1;
         Some(tries)
+    }
+
+    /// Defers `id` until a descriptor slot names it or a copy reads it (`refresh_dirty` unnamed skip).
+    pub fn defer(&mut self, id: u64) {
+        if self.of.contains_key(&id) {
+            self.timer.remove(&id);
+            self.deferred.insert(id);
+        }
+    }
+
+    /// True if `id` currently has a deferred dirty refill waiting.
+    #[inline]
+    pub fn is_deferred(&self, id: u64) -> bool {
+        !self.deferred.is_empty() && self.deferred.contains(&id)
+    }
+
+    /// Removes `id` from `deferred` without inserting into `dirty` (caller handles refill directly).
+    pub fn take_deferred(&mut self, id: u64) -> bool {
+        self.deferred.remove(&id)
+    }
+
+    /// Moves `id` from `deferred` back into `dirty` for the next `refresh_dirty` pass.
+    pub fn wake_dirty(&mut self, id: u64) -> bool {
+        if self.deferred.remove(&id) {
+            self.dirty.insert(id);
+            true
+        } else {
+            false
+        }
     }
 
     /// Textures waiting for another try.
@@ -318,10 +354,12 @@ impl TexWatch {
             self.reports.0 += 1;
             for p in pages(start, len) {
                 if let Some(v) = self.by_title.get(&p) {
-                    self.dirty.extend(v.iter().copied());
-                    if !self.timer.is_empty() {
-                        for id in v {
-                            self.timer.remove(id);
+                    for &id in v {
+                        if !self.deferred.contains(&id) {
+                            self.dirty.insert(id);
+                        }
+                        if !self.timer.is_empty() {
+                            self.timer.remove(&id);
                         }
                     }
                 }
@@ -340,10 +378,12 @@ impl TexWatch {
                 let n = remaining.max(1).min(start + len - at);
                 for p in pages(dev, n) {
                     if let Some(v) = self.by_dev.get(&p) {
-                        self.dirty.extend(v.iter().copied());
-                        if !self.timer.is_empty() {
-                            for id in v {
-                                self.timer.remove(id);
+                        for &id in v {
+                            if !self.deferred.contains(&id) {
+                                self.dirty.insert(id);
+                            }
+                            if !self.timer.is_empty() {
+                                self.timer.remove(&id);
                             }
                         }
                     }
@@ -514,6 +554,28 @@ mod tests {
         w.filled(1);
         assert_eq!(w.stale_report().1, [0, 0, 0]);
         assert_eq!(w.partial_fills, 2);
+    }
+
+    #[test]
+    fn deferred_texture_skips_dirty_until_woken_and_clears_on_remove() {
+        let mut w = TexWatch::default();
+        w.add(1, (0x10_0000, 0x1_0000), vec![]);
+        w.add(2, (0x20_0000, 0x1_0000), vec![]);
+        w.defer(1);
+        w.defer(2);
+        assert!(w.is_deferred(1) && w.is_deferred(2));
+        // Writes to deferred textures do not re-queue them into dirty.
+        assert_eq!(w.written(&[(0x10_0000, 4), (0x20_0000, 4)], |_| None), 0);
+        assert!(w.take_dirty().is_empty());
+        // Naming wakes 1 back into dirty.
+        assert!(w.wake_dirty(1));
+        assert!(!w.is_deferred(1));
+        assert_eq!(w.take_dirty(), vec![1]);
+        // Removing 2 clears its deferred state.
+        w.remove(2);
+        assert!(!w.is_deferred(2));
+        assert!(!w.wake_dirty(2));
+        assert!(!w.take_deferred(2));
     }
 
     #[test]

@@ -64,123 +64,21 @@ impl VulkanBackend {
         let (mut temps, mut work) = (vec![], vec![]);
         let mut ids = self.texw.take_dirty().into_iter();
         while let Some(id) = ids.next() {
+            // Skip unnamed textures that are already filled once: defer their refill until a
+            // descriptor slot names them or a copy reads them (`slotwrite::slot_set`, `ensure_fresh`).
+            if self.tex_keys.get(&id).is_some_and(|&(_, old)| old != GPU_UNFILLED) && !self.naming.contains_key(&id) {
+                self.texw.defer(id);
+                continue;
+            }
             if t0.elapsed() >= limit {
                 self.texw.dirty.insert(id);
                 self.texw.dirty.extend(ids);
                 break;
             }
-            let (Some(img), Some(&(k, old))) = (self.images.get(&id).copied(), self.tex_keys.get(&id)) else {
-                self.texw.remove(id);
-                continue;
-            };
-            if old == GPU_UNFILLED {
-                // Its first fill was refused for now: the whole first fill again (`upload`: the
-                // provider's description, the levels held, the watch). Refused again, it keeps
-                // its place in the retries; anything else that leaves it without a key ends them.
-                self.tex_keys.remove(&id);
-                let r = self.upload(id, &img, Some(k));
-                if let Err(e) = r {
-                    self.note("texture first fill failed at a retry (tried again later)", || format!("{id:#x}: {e}"));
-                    self.tex_keys.insert(id, (k, GPU_UNFILLED));
-                    self.texw.refused(id);
-                } else if self.tex_filled(id) {
-                    self.refreshed.0 += 1;
-                    self.note("texture filled at a retry of its first fill (its memory was not all there before)", || format!("{id:#x}"));
-                } else if !self.tex_keys.contains_key(&id) {
-                    self.texw.remove(id);
-                }
-                continue;
-            }
-            // GPU-filled: the description is kept from the first fill (no provider call), shared, not
-            // copied (a deep clone of its subresources per refresh before).
-            let kept = if old == GPU_FILLED { self.fill_info.get(&id).cloned() } else { None };
-            // A partly filled texture due by time alone: read again only if more of its memory is mapped now.
-            let timer = self.texw.by_timer(id);
-            if let (true, Some(info)) = (timer, kept.as_ref()) {
-                let held = self.tm.as_ref().map_or(0, |t| t.backing_held(fill::address_of(info), fill::tiled_of(info)).iter().map(|r| r.1).sum());
-                if self.texw.partial_unchanged(id, held) {
-                    continue;
-                }
-            }
-            let got = match kept {
-                Some(info) => Some((info, None)),
-                None => {
-                    let t1 = crate::tick::Tick::now();
-                    let r = (self.tex.as_mut().unwrap())(&k);
-                    self.pf("tex:  of which provider (description, CPU detile)", t1);
-                    r.map(|(i, d)| (std::sync::Arc::new(i), d))
-                }
-            };
-            match got {
-                Some((info, None)) if old == GPU_FILLED => {
-                    let t1 = crate::tick::Tick::now();
-                    let prepared = self.gpu_fill_prepare(&img, &info, &mut temps, &mut work, true, true);
-                    self.pf("tex:  of which fill prepare (runs, buffers)", t1);
-                    match prepared {
-                        Ok(fill::Prepared::Yes) => {
-                            self.refreshed.0 += 1;
-                            self.refreshed.1 += info.contents_bytes;
-                            let t1 = crate::tick::Tick::now();
-                            let (pieces, partial) = work.last().map(|w| (w.pieces.clone(), w.partial)).unwrap_or_default();
-                            let held: u64 = pieces.iter().map(|r| r.1).sum();
-                            self.texw.set_dev(id, pieces);
-                            self.pf("tex:  of which watch upkeep (set_dev)", t1);
-                            if partial {
-                                let named = self.naming.contains_key(&id);
-                                self.texw.partial(id, held, named);
-                            } else {
-                                self.texw.partial_complete(id, timer);
-                                self.refill_recovered(id);
-                            }
-                        }
-                        // Not now: it keeps the contents of its last fill and stays on the list
-                        // (`TexWatch::refused`, tried again by `backoff`'s rule). The watch follows
-                        // the mapping as it is now, so a write through the pool window finds the
-                        // texture after a remapping (matched by backing address).
-                        // The fill ring is full: this one and the rest of the list stay dirty for the next
-                        // call (the GPU frees the ring meanwhile); they keep their last contents.
-                        Ok(fill::Prepared::Busy) => {
-                            self.note("texture refills put off: the fill ring is full (the rest of the list at the next refresh)", || format!("{id:#x}, {} more", ids.len()));
-                            self.texw.dirty.insert(id);
-                            self.texw.dirty.extend(ids.by_ref());
-                        }
-                        Ok(fill::Prepared::NotNow(held)) => {
-                            self.texw.set_dev(id, held);
-                            self.texw.stale_mark(id, crate::texwatch::Stale::Old);
-                            let what = if fill::partial_fill_on() { "texture refill put off: none of its memory is mapped (streamed out; the last fill kept, tried again later)" } else { "texture refill refused for now: stale until its memory is all there (tried again later)" };
-                            self.refill_refused(id, what);
-                        }
-                        // For good: a texture filled once whose shape the pass no longer takes cannot
-                        // happen by reading (the shape is the kept description's); counted if it does.
-                        Ok(fill::Prepared::Never) => self.note("texture refill refused for good (stale, no retry)", || format!("{id:#x}")),
-                        Err(e) => {
-                            self.note("texture refill failed: a buffer could not be made (tried again later)", || format!("{id:#x}: {e}"));
-                            self.texw.refused(id);
-                        }
-                    }
-                    let t1 = crate::tick::Tick::now();
-                    self.record_fills(&mut work, &mut temps);
-                    self.pf("tex:  of which record (setup work, its flushes)", t1);
-                }
-                Some((info, Some(data))) => {
-                    // The key (the contents' hash) only once the upload is recorded: a failed
-                    // upload leaves the texture as it was, to be tried again.
-                    match self.upload_info(&img, &info, &data) {
-                        Ok(()) => {
-                            self.tex_keys.insert(id, (k, hash_bytes(&data)));
-                            self.refreshed.0 += 1;
-                            self.refreshed.1 += data.len() as u64;
-                            self.refill_recovered(id);
-                        }
-                        Err(e) => {
-                            self.note("texture refresh upload failed (tried again later)", || format!("{id:#x}: {e}"));
-                            self.texw.refused(id);
-                        }
-                    }
-                }
-                // The provider has no contents for it now (its memory is not readable, or it gives
-                // a description without bytes for a texture the CPU detiled before): stale, tried again.
-                _ => self.refill_refused(id, "texture refresh without contents from the provider: stale (tried again later)"),
+            if !self.refresh_one(id, ids.len(), &mut temps, &mut work, true) {
+                self.texw.dirty.insert(id);
+                self.texw.dirty.extend(ids);
+                break;
             }
         }
         if let Err(e) = self.gpu_fill_submit(std::mem::take(&mut work)) {
@@ -191,6 +89,154 @@ impl VulkanBackend {
         }
         self.texw.publish();
         self.pf("tex: refresh dirty (recorded, no wait)", t0);
+    }
+
+    /// Refills a single watched texture `id`. Returns `false` only when `defer_ring` is true and
+    /// the fill ring is full (`Prepared::Busy`).
+    fn refresh_one(&mut self, id: u64, remaining: usize, temps: &mut Vec<dev::Buf>, work: &mut Vec<FillWork>, defer_ring: bool) -> bool {
+        let (Some(img), Some(&(k, old))) = (self.images.get(&id).copied(), self.tex_keys.get(&id)) else {
+            self.texw.remove(id);
+            return true;
+        };
+        if old == GPU_UNFILLED {
+            // Its first fill was refused for now: the whole first fill again (`upload`: the
+            // provider's description, the levels held, the watch). Refused again, it keeps
+            // its place in the retries; anything else that leaves it without a key ends them.
+            self.tex_keys.remove(&id);
+            let r = self.upload(id, &img, Some(k));
+            if let Err(e) = r {
+                self.note("texture first fill failed at a retry (tried again later)", || format!("{id:#x}: {e}"));
+                self.tex_keys.insert(id, (k, GPU_UNFILLED));
+                self.texw.refused(id);
+            } else if self.tex_filled(id) {
+                self.refreshed.0 += 1;
+                self.note("texture filled at a retry of its first fill (its memory was not all there before)", || format!("{id:#x}"));
+            } else if !self.tex_keys.contains_key(&id) {
+                self.texw.remove(id);
+            }
+            return true;
+        }
+        // GPU-filled: the description is kept from the first fill (no provider call), shared, not
+        // copied (a deep clone of its subresources per refresh before).
+        let kept = if old == GPU_FILLED { self.fill_info.get(&id).cloned() } else { None };
+        // A partly filled texture due by time alone: read again only if more of its memory is mapped now.
+        let timer = self.texw.by_timer(id);
+        if let (true, Some(info)) = (timer, kept.as_ref()) {
+            let held = self.tm.as_ref().map_or(0, |t| t.backing_held(fill::address_of(info), fill::tiled_of(info)).iter().map(|r| r.1).sum());
+            if self.texw.partial_unchanged(id, held) {
+                return true;
+            }
+        }
+        let got = match kept {
+            Some(info) => Some((info, None)),
+            None => {
+                let t1 = crate::tick::Tick::now();
+                let r = (self.tex.as_mut().unwrap())(&k);
+                self.pf("tex:  of which provider (description, CPU detile)", t1);
+                r.map(|(i, d)| (std::sync::Arc::new(i), d))
+            }
+        };
+        match got {
+            Some((info, None)) if old == GPU_FILLED => {
+                let t1 = crate::tick::Tick::now();
+                let prepared = self.gpu_fill_prepare(&img, &info, temps, work, defer_ring, true);
+                self.pf("tex:  of which fill prepare (runs, buffers)", t1);
+                let busy = match prepared {
+                    Ok(fill::Prepared::Yes) => {
+                        self.refreshed.0 += 1;
+                        self.refreshed.1 += info.contents_bytes;
+                        let t1 = crate::tick::Tick::now();
+                        let (pieces, partial) = work.last().map(|w| (w.pieces.clone(), w.partial)).unwrap_or_default();
+                        let held: u64 = pieces.iter().map(|r| r.1).sum();
+                        self.texw.set_dev(id, pieces);
+                        self.pf("tex:  of which watch upkeep (set_dev)", t1);
+                        if partial {
+                            let named = self.naming.contains_key(&id);
+                            self.texw.partial(id, held, named);
+                        } else {
+                            self.texw.partial_complete(id, timer);
+                            self.refill_recovered(id);
+                        }
+                        false
+                    }
+                    // Not now: it keeps the contents of its last fill and stays on the list
+                    // (`TexWatch::refused`, tried again by `backoff`'s rule). The watch follows
+                    // the mapping as it is now, so a write through the pool window finds the
+                    // texture after a remapping (matched by backing address).
+                    // The fill ring is full: this one and the rest of the list stay dirty for the next
+                    // call (the GPU frees the ring meanwhile); they keep their last contents.
+                    Ok(fill::Prepared::Busy) => {
+                        self.note("texture refills put off: the fill ring is full (the rest of the list at the next refresh)", || format!("{id:#x}, {remaining} more"));
+                        true
+                    }
+                    Ok(fill::Prepared::NotNow(held)) => {
+                        self.texw.set_dev(id, held);
+                        self.texw.stale_mark(id, crate::texwatch::Stale::Old);
+                        let what = if fill::partial_fill_on() { "texture refill put off: none of its memory is mapped (streamed out; the last fill kept, tried again later)" } else { "texture refill refused for now: stale until its memory is all there (tried again later)" };
+                        self.refill_refused(id, what);
+                        false
+                    }
+                    // For good: a texture filled once whose shape the pass no longer takes cannot
+                    // happen by reading (the shape is the kept description's); counted if it does.
+                    Ok(fill::Prepared::Never) => {
+                        self.note("texture refill refused for good (stale, no retry)", || format!("{id:#x}"));
+                        false
+                    }
+                    Err(e) => {
+                        self.note("texture refill failed: a buffer could not be made (tried again later)", || format!("{id:#x}: {e}"));
+                        self.texw.refused(id);
+                        false
+                    }
+                };
+                let t1 = crate::tick::Tick::now();
+                self.record_fills(work, temps);
+                self.pf("tex:  of which record (setup work, its flushes)", t1);
+                return !busy;
+            }
+            Some((info, Some(data))) => {
+                // The key (the contents' hash) only once the upload is recorded: a failed
+                // upload leaves the texture as it was, to be tried again.
+                match self.upload_info(&img, &info, &data) {
+                    Ok(()) => {
+                        self.tex_keys.insert(id, (k, hash_bytes(&data)));
+                        self.refreshed.0 += 1;
+                        self.refreshed.1 += data.len() as u64;
+                        self.refill_recovered(id);
+                    }
+                    Err(e) => {
+                        self.note("texture refresh upload failed (tried again later)", || format!("{id:#x}: {e}"));
+                        self.texw.refused(id);
+                    }
+                }
+            }
+            // The provider has no contents for it now (its memory is not readable, or it gives
+            // a description without bytes for a texture the CPU detiled before): stale, tried again.
+            _ => self.refill_refused(id, "texture refresh without contents from the provider: stale (tried again later)"),
+        }
+        true
+    }
+
+    /// Ensures a texture with a deferred or pending dirty refill is refreshed before a copy or
+    /// in-list descriptor bind reads it.
+    pub(crate) fn ensure_fresh(&mut self, id: u64) {
+        let was_deferred = self.texw.take_deferred(id);
+        let was_dirty = self.texw.dirty.remove(&id);
+        if !was_deferred && !was_dirty {
+            return;
+        }
+        if self.tex.is_none() {
+            self.texw.dirty.insert(id);
+            return;
+        }
+        let (mut temps, mut work) = (vec![], vec![]);
+        self.refresh_one(id, 0, &mut temps, &mut work, false);
+        if let Err(e) = self.gpu_fill_submit(std::mem::take(&mut work)) {
+            self.note("texture refresh on the GPU failed", || e);
+        }
+        for t in temps {
+            self.release_temp(t);
+        }
+        self.texw.publish();
     }
 
     /// A refill of `id` was refused for a cause that can pass: counted under `what` with how often

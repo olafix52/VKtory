@@ -316,7 +316,8 @@ pub(crate) fn write(events: &[(u8, &[u8])], sequence: &AtomicU64) {
 /// before the batch can reach the unix side (the remap registration, `crate::maporder`).
 pub(crate) fn write_then(events: &[(u8, &[u8])], sequence: &AtomicU64, then: Option<&mut dyn FnMut(u64)>) {
     let mut b = lock_counted(&BUF, 0);
-    let mut queue_call = false;
+    let mut flush_now = false;
+    let mut take_written = false;
     let mut last = 0;
     for &(kind, payload) in events {
         let seq = sequence.fetch_add(1, Relaxed);
@@ -329,14 +330,18 @@ pub(crate) fn write_then(events: &[(u8, &[u8])], sequence: &AtomicU64, then: Opt
             let entry = u16::from_le_bytes([payload[0], payload[1]]);
             // Execute, Signal, Wait, Present; and CopyPageMappingsRanges (105), a queue operation the
             // renderer releases in queue order (maporder): it goes to the unix side at once.
-            queue_call |= (100..=103).contains(&entry) || entry == crate::record::Entry::CopyPageMappingsRanges as u16;
+            flush_now |= (100..=103).contains(&entry) || entry == crate::record::Entry::CopyPageMappingsRanges as u16;
+            // Only Execute and Present can read textures on the GPU; Signal, Wait, and
+            // CopyPageMappingsRanges flush without draining/re-arming live write guards (Phase 2A:
+            // Signal + CopyPageMappingsRanges were over half of all live_take_written calls).
+            take_written |= entry == crate::record::Entry::Execute as u16 || entry == crate::record::Entry::Present as u16;
         }
     }
     if let Some(then) = then {
         then(last);
     }
-    if queue_call || b.len() >= FLUSH_AT {
-        hand_over(b, queue_call);
+    if flush_now || b.len() >= FLUSH_AT {
+        hand_over(b, take_written);
     }
 }
 
@@ -463,13 +468,11 @@ fn send(b: &mut Vec<u8>, queue: bool) {
         return;
     };
     start_watcher();
-    // Written blocks are guarded again (and the writes told) only with batches that end in a queue call,
-    // as the D3D12 path asks per submission which pages were written (`writes`); writes still reach vkback
-    // before the queue call that may read them (the notes go in front of that call's batch), and new ranges
-    // vkback names are still guarded at every batch (`written_first`). Guarding again at every 256 KiB batch
-    // made a block the title keeps writing fault several times a frame. The A/B switch
-    // `VICTORY_LIVE_REGUARD_AT_SUBMIT` was removed in the merge (rule 28; faults opening a block 227k -> 197k
-    // per 45 s of stream-in, kept under rule 26, title-waits.md).
+    // Written blocks are guarded again (and the writes told) only on batches carrying an Execute
+    // or Present (or explicit flush), matching when the GPU actually samples textures; Signal,
+    // Wait, and CopyPageMappingsRanges flush immediately without draining/re-arming live guards
+    // (writes stay queued in `live_written` for the next Execute/Present). New ranges vkback
+    // names are still guarded at every batch (`written_first`).
     written_first(c, b, queue);
     let mut call = Call::default();
     call.a[0] = b.as_ptr() as u64;
